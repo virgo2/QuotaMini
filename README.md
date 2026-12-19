@@ -1,0 +1,98 @@
+<img src="assets/AppIcon-1024.png" width="112" height="112" alt="QuotaMini icon">
+
+# QuotaMini
+
+**English** · [한국어](README.ko.md)
+
+A tiny macOS menu bar app that shows how much of your **5-hour usage window** is left for
+**Codex**, **Claude Code**, and **Antigravity** — all in a single menu bar item.
+
+<img src="docs/screenshots/menubar-light.png" height="28" alt="Menu bar (light)"> &nbsp;
+<img src="docs/screenshots/menubar-dark.png" height="28" alt="Menu bar (dark)">
+
+<img src="docs/screenshots/popover-light.png" width="300" alt="Popover (light)"> &nbsp;
+<img src="docs/screenshots/popover-dark.png" width="300" alt="Popover (dark)">
+
+## Features
+- One compact menu bar item with each service's logo and remaining percentage.
+  `?` means you need to sign in again, `-` means the lookup failed, and `…` means it is still loading.
+- Click it to see how long until each window resets. If a sign-in has expired, **Sign In Again**
+  runs that CLI's own login command in Terminal.
+- The popover also has **Auto Refresh** (every 1, 2, or 5 minutes; 2 by default), per-service
+  **Show** toggles, **Launch at Login**, **Refresh Now**, and **Quit**.
+- Hide the services you don't use. Hidden services are never queried.
+- Refreshes shortly after your Mac wakes from sleep. No Dock icon.
+- English and Korean, following your system language.
+- Light and dark app icons.
+- Built with Swift, AppKit, and SwiftUI only — no third-party dependencies.
+
+## Requirements
+- macOS 14 Sonoma or later, **Apple Silicon** (arm64) only.
+- At least one of these CLIs, installed and signed in:
+  [Codex CLI](https://github.com/openai/codex) (`codex`),
+  [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`claude`),
+  Antigravity CLI (`agy` 1.5.22 or later).
+
+## Install
+With [Homebrew](https://brew.sh):
+```sh
+brew install --cask virgo2/tap/quotamini
+```
+Or download `QuotaMini-<version>-arm64.zip` from
+[Releases](https://github.com/virgo2/QuotaMini/releases), unzip it, and move `QuotaMini.app`
+to `/Applications`. The app is signed with a Developer ID and notarized by Apple.
+
+On first launch, macOS may ask for permission to read the `Claude Code-credentials` keychain
+item. The prompt may name `security`, the system tool QuotaMini uses to read it. Choose
+**Always Allow** so you aren't asked again, or **Deny** and hide Claude.
+
+## How it works and privacy
+QuotaMini only **reads** the sign-in data that each CLI already stores. It never refreshes or
+modifies tokens, so it cannot sign you out of a CLI, and it sends each token only to that
+provider's own usage endpoint. When a token has expired, QuotaMini shows `?` and offers to run
+that CLI's login command for you.
+
+| Service | Sign-in data (read only) | Request |
+|---|---|---|
+| Codex | `~/.codex/auth.json` (`CODEX_HOME` if set) | `GET https://chatgpt.com/backend-api/wham/usage` |
+| Claude | Keychain item `Claude Code-credentials`, else `~/.claude/.credentials.json` | `GET https://api.anthropic.com/api/oauth/usage` |
+| Antigravity | handled by `agy` itself | runs `agy usage --json` (Gemini 5-hour window) |
+
+- QuotaMini itself contacts only the two endpoints above, using an ephemeral session (no cookies
+  or cache). Antigravity's network traffic is handled by `agy`.
+- QuotaMini has no analytics or telemetry and runs no servers of its own.
+- Tokens and response bodies are never written to logs or shown in error messages (HTTP status
+  codes only).
+- Settings live in `~/Library/Preferences/com.eungillee.QuotaMini.plist`.
+
+> **Unofficial endpoints.** The Codex and Claude usage endpoints are not public APIs. They are the
+> same ones the official apps use, and they may change or break without notice. Antigravity uses
+> its documented `agy usage --json` command.
+
+## Tip: MacBooks with a notch
+If the menu bar is crowded, macOS hides items behind the notch. You can tighten the spacing
+between all menu bar items, then log out and back in:
+```sh
+defaults -currentHost write -globalDomain NSStatusItemSpacing -int 8
+defaults -currentHost write -globalDomain NSStatusItemSelectionPadding -int 8
+```
+To undo, delete both keys, then log out and back in:
+```sh
+defaults -currentHost delete -globalDomain NSStatusItemSpacing
+defaults -currentHost delete -globalDomain NSStatusItemSelectionPadding
+```
+Hiding the services you don't use also makes QuotaMini narrower.
+
+## Build from source
+```sh
+swift build && swift test        # build and run the tests
+scripts/build-app.sh             # dist/QuotaMini.app (needs a Developer ID certificate)
+scripts/build-app.sh --notarize  # also notarize and make the release zip
+scripts/make-icon.sh             # regenerate the app icon from assets/icon/*.svg
+```
+`.build/debug/quota-probe` prints a live lookup in the terminal (tokens are never printed).
+
+## License
+[MIT](LICENSE). The service logos come from [CodexBar](https://github.com/steipete/CodexBar)
+(MIT) and remain trademarks of their owners; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+QuotaMini is not affiliated with OpenAI, Anthropic, or Google.

@@ -1,0 +1,128 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    
+  <clipPath id="squircleClip">
+    <path d="M 315 100 L 709 100 C 849 100, 924 175, 924 315 L 924 709 C 924 849, 849 924, 709 924 L 315 924 C 175 924, 100 849, 100 709 L 100 315 C 100 175, 175 100, 315 100 Z"/>
+  </clipPath>
+  <clipPath id="clipBottom"><path d="M 238 670 C 234 604, 330 562, 514 560 C 694 558, 792 604, 784 674 C 776 732, 672 754, 510 754 C 348 754, 244 730, 238 670 Z"/></clipPath>
+  <clipPath id="clipMiddle"><path d="M 314 490 C 310 428, 390 392, 518 396 C 644 400, 718 438, 710 498 C 702 552, 622 574, 508 572 C 392 570, 318 546, 314 490 Z"/></clipPath>
+  <clipPath id="clipTop"><path d="M 404 336 C 400 282, 456 250, 532 254 C 608 258, 650 294, 642 344 C 634 386, 580 404, 516 402 C 448 400, 408 378, 404 336 Z"/></clipPath>
+  <filter id="iconShadow" x="-15%" y="-10%" width="130%" height="135%">
+    <feDropShadow dx="0" dy="18" stdDeviation="24" flood-color="#0F1117" flood-opacity="0.28"/>
+    <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#0F1117" flood-opacity="0.16"/>
+  </filter>
+  <filter id="groundBlur" x="-25%" y="-40%" width="150%" height="180%">
+    <feGaussianBlur stdDeviation="18"/>
+  </filter>
+  <filter id="contactBlur" x="-20%" y="-40%" width="140%" height="180%">
+    <feGaussianBlur stdDeviation="8"/>
+  </filter>
+  <filter id="rimBlur" x="-25%" y="-25%" width="150%" height="150%">
+    <feGaussianBlur stdDeviation="12"/>
+  </filter>
+  <filter id="matteGrain">
+    <feTurbulence type="fractalNoise" baseFrequency="1.15" numOctaves="3" seed="3"/>
+    <feColorMatrix type="saturate" values="0"/>
+    <feComponentTransfer><feFuncA type="linear" slope="0.055"/></feComponentTransfer>
+  </filter>
+  <filter id="stonewareSpeckle">
+    <feTurbulence type="fractalNoise" baseFrequency="0.45" numOctaves="2" seed="17"/>
+    <feColorMatrix type="matrix" values="0 0 0 0 0.24  0 0 0 0 0.19  0 0 0 0 0.14  0 0 0 2.6 -1.55"/>
+  </filter>
+  <filter id="lightSpeckle">
+    <feTurbulence type="fractalNoise" baseFrequency="0.48" numOctaves="2" seed="23"/>
+    <feColorMatrix type="matrix" values="0 0 0 0 0.85  0 0 0 0 0.82  0 0 0 0 0.78  0 0 0 2.4 -1.60"/>
+  </filter>
+
+    <linearGradient id="rimNight" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#D7DCFF" stop-opacity="0.28"/>
+      <stop offset="16%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="88%" stop-color="#000000" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.45"/>
+    </linearGradient>
+    <linearGradient id="midnightBg" x1="14%" y1="0%" x2="86%" y2="100%">
+      <stop offset="0%" stop-color="#2F2B52"/>
+      <stop offset="48%" stop-color="#1A1935"/>
+      <stop offset="100%" stop-color="#0D0D1F"/>
+    </linearGradient>
+    <!-- Soft warm twilight moon/gallery wash from upper left -->
+    <radialGradient id="amberMoon" cx="22%" cy="20%" r="70%">
+      <stop offset="0%" stop-color="#FFE0C2" stop-opacity="0.22"/>
+      <stop offset="42%" stop-color="#9A8CE8" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#0D0D1F" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="nightBlue" x1="16%" y1="0%" x2="84%" y2="100%">
+      <stop offset="0%" stop-color="#9AA5FF"/>
+      <stop offset="44%" stop-color="#6772D6"/>
+      <stop offset="86%" stop-color="#3E4699"/>
+      <stop offset="100%" stop-color="#4A52A6"/>
+    </linearGradient>
+    <linearGradient id="nightCoral" x1="16%" y1="0%" x2="84%" y2="100%">
+      <stop offset="0%" stop-color="#FFB08E"/>
+      <stop offset="44%" stop-color="#E67752"/>
+      <stop offset="86%" stop-color="#AA4528"/>
+      <stop offset="100%" stop-color="#BA5235"/>
+    </linearGradient>
+    <linearGradient id="nightMint" x1="18%" y1="0%" x2="82%" y2="100%">
+      <stop offset="0%" stop-color="#9CEFD7"/>
+      <stop offset="44%" stop-color="#56C2A6"/>
+      <stop offset="86%" stop-color="#2D846E"/>
+      <stop offset="100%" stop-color="#39947E"/>
+    </linearGradient>
+    <filter id="nightDrop" x="-16%" y="-10%" width="132%" height="136%">
+      <feDropShadow dx="6" dy="14" stdDeviation="15" flood-color="#070612" flood-opacity="0.60"/>
+    </filter>
+    <filter id="nightGrain">
+      <feTurbulence type="fractalNoise" baseFrequency="0.90" numOctaves="3" stitchTiles="stitch"/>
+      <feColorMatrix type="saturate" values="0"/>
+      <feComponentTransfer><feFuncA type="linear" slope="0.04"/></feComponentTransfer>
+    </filter>
+  </defs>
+
+  <path d="M 315 100 L 709 100 C 849 100, 924 175, 924 315 L 924 709 C 924 849, 849 924, 709 924 L 315 924 C 175 924, 100 849, 100 709 L 100 315 C 100 175, 175 100, 315 100 Z" fill="#171628" filter="url(#iconShadow)"/>
+
+  <g clip-path="url(#squircleClip)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#midnightBg)"/>
+    <rect x="100" y="100" width="824" height="824" fill="url(#amberMoon)"/>
+    <rect x="100" y="100" width="824" height="824" filter="url(#nightGrain)"/>
+
+    <!-- Subtle warm luminous floor reflection beneath stones -->
+    <ellipse cx="524" cy="768" rx="258" ry="34" fill="#7D86F0" opacity="0.22" filter="url(#groundBlur)"/>
+    <ellipse cx="516" cy="754" rx="210" ry="16" fill="#060512" opacity="0.68" filter="url(#contactBlur)"/>
+
+    <!-- Bottom Stone -->
+    <g filter="url(#nightDrop)">
+      <path d="M 238 670 C 234 604, 330 562, 514 560 C 694 558, 792 604, 784 674 C 776 732, 672 754, 510 754 C 348 754, 244 730, 238 670 Z" fill="url(#nightBlue)"/>
+      <g clip-path="url(#clipBottom)">
+        <ellipse cx="368" cy="588" rx="185" ry="50" fill="#FFE8D6" opacity="0.20" filter="url(#groundBlur)"/>
+        <ellipse cx="518" cy="572" rx="178" ry="26" fill="#181B52" opacity="0.58" filter="url(#contactBlur)"/>
+        <path d="M 300 742 Q 512 758 720 740" fill="none" stroke="#B6BFFF" stroke-width="11" opacity="0.18" filter="url(#contactBlur)"/>
+        <rect x="220" y="548" width="580" height="220" filter="url(#matteGrain)"/>
+        <rect x="220" y="548" width="580" height="220" filter="url(#stonewareSpeckle)" opacity="0.26"/>
+      </g>
+    </g>
+
+    <!-- Middle Stone -->
+    <g transform="rotate(-2.4 512 484)" filter="url(#nightDrop)">
+      <path d="M 314 490 C 310 428, 390 392, 518 396 C 644 400, 718 438, 710 498 C 702 552, 622 574, 508 572 C 392 570, 318 546, 314 490 Z" fill="url(#nightCoral)"/>
+      <g clip-path="url(#clipMiddle)">
+        <ellipse cx="416" cy="422" rx="145" ry="42" fill="#FFF0E0" opacity="0.24" filter="url(#groundBlur)"/>
+        <ellipse cx="526" cy="402" rx="116" ry="20" fill="#521608" opacity="0.52" filter="url(#contactBlur)"/>
+        <rect x="300" y="383" width="430" height="205" filter="url(#matteGrain)"/>
+        <rect x="300" y="383" width="430" height="205" filter="url(#stonewareSpeckle)" opacity="0.28"/>
+      </g>
+    </g>
+
+    <!-- Top Stone -->
+    <g transform="rotate(3.6 522 326)" filter="url(#nightDrop)">
+      <path d="M 404 336 C 400 282, 456 250, 532 254 C 608 258, 650 294, 642 344 C 634 386, 580 404, 516 402 C 448 400, 408 378, 404 336 Z" fill="url(#nightMint)"/>
+      <g clip-path="url(#clipTop)">
+        <ellipse cx="470" cy="278" rx="92" ry="30" fill="#F2FFFA" opacity="0.28" filter="url(#groundBlur)"/>
+        <rect x="390" y="243" width="270" height="175" filter="url(#matteGrain)"/>
+        <rect x="390" y="243" width="270" height="175" filter="url(#stonewareSpeckle)" opacity="0.24"/>
+      </g>
+    </g>
+
+    <path d="M 315 100 L 709 100 C 849 100, 924 175, 924 315 L 924 709 C 924 849, 849 924, 709 924 L 315 924 C 175 924, 100 849, 100 709 L 100 315 C 100 175, 175 100, 315 100 Z" fill="none" stroke="url(#rimNight)" stroke-width="5"/>
+  </g>
+</svg>

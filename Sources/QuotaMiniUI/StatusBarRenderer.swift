@@ -1,0 +1,103 @@
+import AppKit
+import QuotaCore
+
+/// 메뉴바 항목 하나에 들어갈 그림을 만든다: [로고] 2%  [로고] 70%  [로고] 48%
+/// 단색 템플릿 이미지라 다크/라이트 모드에서 시스템이 색을 자동으로 바꾼다.
+public enum StatusBarRenderer {
+    /// 로고 틀 크기. SVG 안쪽 여백(약 10%)을 빼면 보이는 로고 높이는 약 12.5pt(캡처와 같음).
+    public static let iconSize: CGFloat = 15
+    /// 로고 틀과 숫자 틀 사이. 로고 여백·숫자 옆 여백이 더해져 보이는 간격은 약 4pt(2배율 미리보기에서 측정).
+    public static let iconToText: CGFloat = 0.5
+    /// 앞 숫자 틀과 다음 로고 틀 사이. 보이는 간격은 약 6.5pt(사용자 요청: 촘촘하게, 6~8pt).
+    public static let itemGap: CGFloat = 3
+    public static let fontSize: CGFloat = 13
+    /// 아직 조회 전일 때의 표시.
+    public static let pendingLabel = "…"
+    /// 숫자 칸이 적어도 차지하는 폭의 기준 문자열(고정폭 숫자 두 자리).
+    static let minWidthLabel = "00%"
+
+    public struct Item: Equatable, Sendable {
+        public let service: Service
+        public let label: String
+        public init(service: Service, label: String) {
+            self.service = service
+            self.label = label
+        }
+    }
+
+    public struct Layout: Equatable {
+        public struct Slot: Equatable {
+            public let service: Service
+            public let label: String
+            public let iconRect: CGRect
+            public let textOrigin: CGPoint
+            public let textWidth: CGFloat
+        }
+        public let size: CGSize
+        public let slots: [Slot]
+    }
+
+    /// 조회 결과를 활성 서비스 순서(`Service.allCases`)의 표시 항목으로 바꾼다. 아직 결과가 없는 활성 서비스는 "…".
+    public static func items(
+        from readings: [QuotaReading],
+        enabledServices: [Service] = Service.allCases
+    ) -> [Item] {
+        let enabledSet = Set(enabledServices)
+        let ordered = Service.allCases.filter { enabledSet.contains($0) }
+        let targets = ordered.isEmpty ? ServicePreferences.defaultServices : ordered
+        return targets.map { service in
+            let label = readings.first { $0.service == service }?.status.shortLabel ?? pendingLabel
+            return Item(service: service, label: label)
+        }
+    }
+
+    static var font: NSFont { NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .regular) }
+
+    static func textAttributes() -> [NSAttributedString.Key: Any] {
+        [.font: font, .foregroundColor: NSColor.black]
+    }
+
+    public static func layout(for items: [Item], height: CGFloat) -> Layout {
+        let attrs = textAttributes()
+        var x: CGFloat = 0
+        var slots: [Layout.Slot] = []
+        let iconY = ((height - iconSize) / 2).rounded()
+        let textHeight = ceil(("0%" as NSString).size(withAttributes: attrs).height)
+        let textY = ((height - textHeight) / 2).rounded()
+        // 숫자 칸은 최소 두 자리(`00%`) 폭을 잡는다. `…`·`?`·`-`·한 자리 %로 바뀌어도 메뉴바 폭이 그대로다.
+        // 빈 자리는 숫자 뒤(다음 로고 앞)에 둔다. 로고와 숫자는 붙어 있어야 어느 서비스 값인지 읽기 쉽다.
+        // `100%`일 때만 한 자리만큼 넓어진다(모든 칸을 세 자리로 잡으면 평소 간격이 벌어짐).
+        let minTextWidth = ceil((minWidthLabel as NSString).size(withAttributes: attrs).width)
+        for (i, item) in items.enumerated() {
+            if i > 0 { x += itemGap }
+            let iconRect = CGRect(x: x, y: iconY, width: iconSize, height: iconSize)
+            x += iconSize + iconToText
+            let w = max(minTextWidth, ceil((item.label as NSString).size(withAttributes: attrs).width))
+            slots.append(.init(service: item.service, label: item.label, iconRect: iconRect,
+                               textOrigin: CGPoint(x: x, y: textY), textWidth: w))
+            x += w
+        }
+        return Layout(size: CGSize(width: ceil(x), height: height), slots: slots)
+    }
+
+    /// 메뉴바에 넣을 템플릿 이미지. 그리기는 화면 배율에 맞춰 표시할 때마다 일어나 레티나에서도 선명하다.
+    @MainActor public static func image(for items: [Item], height: CGFloat) -> NSImage {
+        let layout = layout(for: items, height: height)
+        let icons = Dictionary(uniqueKeysWithValues: Service.allCases.map { ($0, ServiceIcons.image(for: $0)) })
+        let attrs = textAttributes()
+        let image = NSImage(size: layout.size, flipped: false) { _ in
+            for slot in layout.slots {
+                icons[slot.service]??.draw(in: slot.iconRect)
+                (slot.label as NSString).draw(at: slot.textOrigin, withAttributes: attrs)
+            }
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = accessibilityText(for: items)
+        return image
+    }
+
+    public static func accessibilityText(for items: [Item]) -> String {
+        items.map { "\($0.service.displayName) \($0.label)" }.joined(separator: ", ")
+    }
+}

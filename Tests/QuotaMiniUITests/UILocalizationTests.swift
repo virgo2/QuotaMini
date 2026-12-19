@@ -1,0 +1,63 @@
+import Foundation
+import Testing
+@testable import QuotaMiniUI
+
+@Suite struct UILocalizationTests {
+    private static func loadStrings(language: String) throws -> [String: String] {
+        let url = try #require(
+            UIL10n.bundle.url(forResource: "Localizable", withExtension: "strings", subdirectory: "\(language).lproj")
+        )
+        let dict = try #require(NSDictionary(contentsOf: url) as? [String: String])
+        return dict
+    }
+
+    private static func formatSpecifiers(in text: String) -> [String] {
+        let pattern = #"%(\d+\$)?[@diuoxXfFeEgGcCsSp]"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.matches(in: text, range: range).compactMap {
+            Range($0.range, in: text).map { String(text[$0]) }
+        }
+    }
+
+    @Test func englishAndKoreanTablesHaveIdenticalKeysAndSpecifiers() throws {
+        let en = try Self.loadStrings(language: "en")
+        let ko = try Self.loadStrings(language: "ko")
+
+        #expect(!en.isEmpty)
+        #expect(Set(en.keys) == Set(ko.keys), "UI en/ko 번역 키가 100% 일치해야 함")
+
+        for key in en.keys.sorted() {
+            let enVal = try #require(en[key])
+            let koVal = try #require(ko[key])
+            #expect(!enVal.isEmpty, "en[\(key)] 비어 있음")
+            #expect(!koVal.isEmpty, "ko[\(key)] 비어 있음")
+            #expect(
+                Self.formatSpecifiers(in: enVal) == Self.formatSpecifiers(in: koVal),
+                "포맷 지정자 불일치: \(key) -> en=\(enVal), ko=\(koVal)"
+            )
+        }
+    }
+
+    @Test func resolvesBothEnglishAndKoreanStrings() throws {
+        let en = try #require(UIL10n.lprojBundle(for: "en"))
+        let ko = try #require(UIL10n.lprojBundle(for: "ko"))
+
+        #expect(UIL10n.string("popover.auto_refresh", bundle: en) == "Auto Refresh")
+        #expect(UIL10n.string("popover.auto_refresh", bundle: ko) == "자동 갱신")
+        #expect(UIL10n.format("popover.interval_minutes", bundle: en, 2) == "2m")
+        #expect(UIL10n.format("popover.interval_minutes", bundle: ko, 2) == "2분")
+        #expect(UIL10n.format("login_item.register_failed", bundle: en, 1) == "Could not enable (code 1)")
+        #expect(UIL10n.format("login_item.register_failed", bundle: ko, 1) == "등록하지 못했습니다 (코드 1)")
+    }
+
+    @Test func preferredBundleSelectsKoreanAndFallsBackToEnglish() {
+        let ko = UIL10n.preferredBundle(preferredLanguages: ["ko-KR"])
+        let en = UIL10n.preferredBundle(preferredLanguages: ["en-US"])
+        let fallback = UIL10n.preferredBundle(preferredLanguages: ["de-DE"])
+
+        #expect(UIL10n.string("popover.quit", bundle: ko) == "종료")
+        #expect(UIL10n.string("popover.quit", bundle: en) == "Quit")
+        #expect(UIL10n.string("popover.quit", bundle: fallback) == "Quit")
+    }
+}

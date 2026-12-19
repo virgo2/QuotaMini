@@ -1,0 +1,22 @@
+/* Popover */
+"popover.show_services" = "Show";
+"popover.keep_one_service" = "At least one service must stay enabled";
+"popover.auto_refresh" = "Auto Refresh";
+"popover.interval_minutes" = "%dm";
+"popover.launch_at_login" = "Launch at Login";
+"popover.open_login_items" = "Open Login Items Settings";
+"popover.refresh_now" = "Refresh Now";
+"popover.refreshing" = "Refreshing…";
+"popover.quit" = "Quit";
+"popover.sign_in_again" = "Sign In Again";
+"popover.status.needs_login" = "Sign-in required · %@";
+"popover.status.failed" = "Failed · %@";
+"popover.status.checking" = "Checking…";
+"popover.last_updated.none" = "Not updated yet";
+"popover.last_updated.at" = "Updated %@";
+
+/* Launch at Login */
+"login_item.outside_bundle" = "Available only when running QuotaMini.app";
+"login_item.approval_needed" = "Allow QuotaMini in System Settings › General › Login Items";
+"login_item.register_failed" = "Could not enable (code %d)";
+"login_item.unregister_failed" = "Could not disable (code %d)";

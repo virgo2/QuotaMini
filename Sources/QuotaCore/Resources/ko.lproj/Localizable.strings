@@ -1,0 +1,40 @@
+/* Reset time */
+"reset.unknown" = "초기화 시각 모름";
+"reset.hours_minutes" = "%dh %dm 후 초기화";
+"reset.minutes" = "%dm 후 초기화";
+
+/* Common errors */
+"error.unexpected_response" = "응답 형식이 예상과 다름";
+"error.no_five_hour_window" = "5시간 창 없음";
+"error.missing_five_hour_usage" = "5시간 창 정보 없음";
+"error.token_expired" = "토큰 만료";
+"error.auth_rejected" = "인증 거부(%d)";
+"error.rate_limited" = "요청 제한(429)";
+"error.network" = "네트워크 오류";
+
+/* Codex */
+"codex.no_login" = "Codex 로그인 정보 없음";
+
+/* Claude */
+"claude.no_login" = "Claude Code 로그인 정보 없음";
+"claude.keychain_failed" = "키체인 조회 실패(종료 코드 %d)";
+"claude.keychain_timeout" = "키체인 응답 시간 초과";
+"claude.keychain_launch_failed" = "키체인 실행 실패";
+
+/* Antigravity */
+"agy.not_json" = "JSON 아님";
+"agy.login_required" = "agy 로그인 필요";
+"agy.status" = "agy 상태 %@";
+"agy.status_unknown" = "agy 오류 상태";
+"agy.no_usage_groups" = "사용량 묶음 없음";
+"agy.no_remaining_fraction" = "남은 비율 없음";
+"agy.no_output" = "agy 출력 없음(종료 코드 %d)";
+"agy.not_installed" = "agy 설치 안 됨";
+"agy.temp_dir_failed" = "임시 폴더 생성 실패";
+"agy.timeout" = "agy 응답 시간 초과";
+"agy.launch_failed" = "agy 실행 실패";
+
+/* Terminal re-login script */
+"login.script.comment" = "QuotaMini: %@ 다시 로그인";
+"login.script.start" = "QuotaMini: %@ 다시 로그인을 시작합니다.";
+"login.script.done" = "끝나면 이 창을 닫으세요. QuotaMini는 다음 자동 갱신이나 '지금 새로고침' 때 반영합니다.";

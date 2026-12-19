@@ -1,0 +1,40 @@
+/* Reset time */
+"reset.unknown" = "Reset time unknown";
+"reset.hours_minutes" = "Resets in %dh %dm";
+"reset.minutes" = "Resets in %dm";
+
+/* Common errors */
+"error.unexpected_response" = "Unexpected response format";
+"error.no_five_hour_window" = "No 5-hour window";
+"error.missing_five_hour_usage" = "Missing 5-hour window usage";
+"error.token_expired" = "Token expired";
+"error.auth_rejected" = "Auth rejected (%d)";
+"error.rate_limited" = "Rate limited (429)";
+"error.network" = "Network error";
+
+/* Codex */
+"codex.no_login" = "Codex sign-in not found";
+
+/* Claude */
+"claude.no_login" = "Claude Code sign-in not found";
+"claude.keychain_failed" = "Keychain lookup failed (exit %d)";
+"claude.keychain_timeout" = "Keychain lookup timed out";
+"claude.keychain_launch_failed" = "Failed to run Keychain lookup";
+
+/* Antigravity */
+"agy.not_json" = "Invalid JSON response";
+"agy.login_required" = "agy sign-in required";
+"agy.status" = "agy status %@";
+"agy.status_unknown" = "agy returned an error status";
+"agy.no_usage_groups" = "No usage groups";
+"agy.no_remaining_fraction" = "Missing remaining fraction";
+"agy.no_output" = "No agy output (exit %d)";
+"agy.not_installed" = "agy not installed";
+"agy.temp_dir_failed" = "Failed to create temp folder";
+"agy.timeout" = "agy timed out";
+"agy.launch_failed" = "Failed to run agy";
+
+/* Terminal re-login script */
+"login.script.comment" = "QuotaMini: Sign in to %@ again";
+"login.script.start" = "QuotaMini: Starting %@ sign-in.";
+"login.script.done" = "You can close this window when done. QuotaMini updates on the next auto refresh or 'Refresh Now'.";
