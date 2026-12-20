@@ -15,6 +15,16 @@ public enum ServiceIcons {
         return image
     }
 
+    /// 시각적 크기 보정 비율.
+    /// Antigravity SVG는 위쪽 꼭대기(y=9.85)부터 바닥(y=91.67)까지 꽉 찬 면이라
+    /// 같은 틀에서 Codex·Claude보다 위로 도드라져 보이므로 소폭 줄여 균형을 맞춘다.
+    public static func opticalScale(for service: Service) -> CGFloat {
+        switch service {
+        case .antigravity: 0.86
+        case .codex, .claude: 1.0
+        }
+    }
+
     @MainActor private static var cache: [Service: NSImage] = [:]
 
     static func svgSource(for service: Service) -> String {

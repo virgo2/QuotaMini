@@ -18,8 +18,9 @@ A tiny macOS menu bar app that shows how much of your **5-hour usage window** is
   `?` means you need to sign in again, `-` means the lookup failed, and `…` means it is still loading.
 - Click it to see how long until each window resets. If a sign-in has expired, **Sign In Again**
   runs that CLI's own login command in Terminal.
-- The popover also has **Auto Refresh** (every 1, 2, or 5 minutes; 2 by default), per-service
-  **Show** toggles, **Launch at Login**, **Refresh Now**, and **Quit**.
+- The popover also has per-service **Show** toggles, per-service **Auto Refresh** intervals
+  (1, 2, or 5 minutes; default 2m for Codex and Antigravity, 5m for Claude), **Launch at Login**,
+  **Refresh Now**, and **Quit**.
 - Hide the services you don't use. Hidden services are never queried.
 - Refreshes shortly after your Mac wakes from sleep. No Dock icon.
 - English and Korean, following your system language.
@@ -65,9 +66,15 @@ that CLI's login command for you.
   codes only).
 - Settings live in `~/Library/Preferences/com.eungillee.QuotaMini.plist`.
 
-> **Unofficial endpoints.** The Codex and Claude usage endpoints are not public APIs. They are the
-> same ones the official apps use, and they may change or break without notice. Antigravity uses
-> its documented `agy usage --json` command.
+> **Unofficial endpoints & `-` (rate limits).** The Codex and Claude usage endpoints are not
+> public APIs. They are the same ones the official apps use, and they may change or rate-limit
+> (`HTTP 429`) without notice — especially Claude's `/api/oauth/usage`. After a `429`, QuotaMini
+> slows automatic checks for that service only (5 → 10 → 15 minutes). During a `429` or another
+> transient error such as a network failure, it keeps showing the last valid percentage for up to
+> 20 minutes after the last successful check (or until the 5-hour window resets, if sooner), then
+> shows `-`. If you see `-` often, set that service's interval to `5` minutes (Claude's default).
+> Clicking **Refresh Now** repeatedly while rate-limited can make the limit last longer, so wait
+> about 5 minutes instead. Antigravity uses its documented `agy usage --json` command.
 
 ## Tip: MacBooks with a notch
 If the menu bar is crowded, macOS hides items behind the notch. You can tighten the spacing

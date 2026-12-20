@@ -35,11 +35,19 @@ public struct QuotaReading: Sendable {
     public let service: Service
     public let status: QuotaStatus
     public let fetchedAt: Date
+    /// 서버가 요청 제한(HTTP 429)을 반환했는지 여부(번역 문자열에 의존하지 않고 백오프 판단에 쓴다).
+    public let isRateLimited: Bool
 
-    public init(service: Service, status: QuotaStatus, fetchedAt: Date = Date()) {
+    public init(
+        service: Service,
+        status: QuotaStatus,
+        fetchedAt: Date = Date(),
+        isRateLimited: Bool = false
+    ) {
         self.service = service
         self.status = status
         self.fetchedAt = fetchedAt
+        self.isRateLimited = isRateLimited
     }
 }
 

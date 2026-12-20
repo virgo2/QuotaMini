@@ -1,7 +1,7 @@
 /* Popover */
 "popover.show_services" = "표시";
 "popover.keep_one_service" = "최소 1개 서비스는 켜 두어야 합니다";
-"popover.auto_refresh" = "자동 갱신";
+"popover.auto_refresh_minutes" = "자동 갱신 (분)";
 "popover.interval_minutes" = "%d분";
 "popover.launch_at_login" = "로그인 시 자동 실행";
 "popover.open_login_items" = "로그인 항목 설정 열기";
@@ -11,6 +11,8 @@
 "popover.sign_in_again" = "다시 로그인";
 "popover.status.needs_login" = "재승인 필요 · %@";
 "popover.status.failed" = "조회 실패 · %@";
+"popover.status.stale_recent" = "%@ · 직전 값";
+"popover.status.stale_minutes" = "%@ · %d분 전 값";
 "popover.status.checking" = "조회 중…";
 "popover.last_updated.none" = "아직 갱신 전";
 "popover.last_updated.at" = "마지막 갱신 %@";

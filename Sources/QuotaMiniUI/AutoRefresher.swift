@@ -94,24 +94,29 @@ private final class CleanupBag: @unchecked Sendable {
     }
 }
 
-/// 자동 갱신 시각 관리: 정해진 시각에 `action`을 부르고, 잠자기 동안은 멈췄다가 깨어나면 잠시 뒤 부른다.
+/// 자동 갱신 시각 관리: 정해진 시각에 `action`을 부르고, 잠자기 동안은 멈췄다가 깨어나면 잠시 뒤 `wakeAction`(미지정 시 `action`)을 부른다.
 /// (잠든 사이 지난 예약이 깨자마자 네트워크 없이 조회해 `-`가 남는 것을 막는다.)
 @MainActor final class AutoRefresher {
     private let center: NotificationCenter
     private let wakeDelay: TimeInterval
     private let action: @MainActor () -> Void
+    private let wakeAction: @MainActor () -> Void
     private let cleanup: CleanupBag
     private(set) var isAsleep = false
     private(set) var nextFireDate: Date?
+    /// 예약 시각까지의 대기 시간을 재는 시계. 시험에서 호출하는 쪽의 가짜 시계와 맞춘다(어긋나면 0초 예약이 되풀이됨).
+    var now: @MainActor () -> Date = Date.init
 
     init(
         center: NotificationCenter = NSWorkspace.shared.notificationCenter,
         wakeDelay: TimeInterval = RefreshPolicy.wakeDelay,
-        action: @escaping @MainActor () -> Void
+        action: @escaping @MainActor () -> Void,
+        wakeAction: (@MainActor () -> Void)? = nil
     ) {
         self.center = center
         self.wakeDelay = wakeDelay
         self.action = action
+        self.wakeAction = wakeAction ?? action
         self.cleanup = CleanupBag(center: center)
     }
 
@@ -139,7 +144,7 @@ private final class CleanupBag: @unchecked Sendable {
         cancelScheduled()
         guard !isAsleep else { return }
         nextFireDate = date
-        let delay = max(0, date.timeIntervalSinceNow)
+        let delay = max(0, date.timeIntervalSince(now()))
         let id = cleanup.makeID()
         let task = Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
@@ -175,7 +180,7 @@ private final class CleanupBag: @unchecked Sendable {
             try? await Task.sleep(for: .seconds(delay))
             guard !Task.isCancelled, let self else { return }
             cleanup.clearWakeIfCurrent(id: id)
-            action()
+            wakeAction()
         }
         cleanup.setWake(id: id, task: task)
     }

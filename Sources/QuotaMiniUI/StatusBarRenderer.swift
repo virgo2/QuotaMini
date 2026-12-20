@@ -8,8 +8,8 @@ public enum StatusBarRenderer {
     public static let iconSize: CGFloat = 15
     /// 로고 틀과 숫자 틀 사이. 로고 여백·숫자 옆 여백이 더해져 보이는 간격은 약 4pt(2배율 미리보기에서 측정).
     public static let iconToText: CGFloat = 0.5
-    /// 앞 숫자 틀과 다음 로고 틀 사이. 보이는 간격은 약 6.5pt(사용자 요청: 촘촘하게, 6~8pt).
-    public static let itemGap: CGFloat = 3
+    /// 앞 숫자 틀과 다음 로고 틀 사이. 100%처럼 세 자리일 때도 다음 서비스 로고와 구분되도록 여유를 둔다.
+    public static let itemGap: CGFloat = 5.5
     public static let fontSize: CGFloat = 13
     /// 아직 조회 전일 때의 표시.
     public static let pendingLabel = "…"
@@ -80,6 +80,19 @@ public enum StatusBarRenderer {
         return Layout(size: CGSize(width: ceil(x), height: height), slots: slots)
     }
 
+    /// 서비스별 시각적 크기 보정을 적용한 실제 로고 그리기 사각형(슬롯 `iconRect` 안 중앙 정렬).
+    public static func iconDrawRect(for service: Service, in iconRect: CGRect) -> CGRect {
+        let scale = ServiceIcons.opticalScale(for: service)
+        let w = iconRect.width * scale
+        let h = iconRect.height * scale
+        return CGRect(
+            x: iconRect.minX + (iconRect.width - w) / 2,
+            y: iconRect.minY + (iconRect.height - h) / 2,
+            width: w,
+            height: h
+        )
+    }
+
     /// 메뉴바에 넣을 템플릿 이미지. 그리기는 화면 배율에 맞춰 표시할 때마다 일어나 레티나에서도 선명하다.
     @MainActor public static func image(for items: [Item], height: CGFloat) -> NSImage {
         let layout = layout(for: items, height: height)
@@ -87,7 +100,7 @@ public enum StatusBarRenderer {
         let attrs = textAttributes()
         let image = NSImage(size: layout.size, flipped: false) { _ in
             for slot in layout.slots {
-                icons[slot.service]??.draw(in: slot.iconRect)
+                icons[slot.service]??.draw(in: iconDrawRect(for: slot.service, in: slot.iconRect))
                 (slot.label as NSString).draw(at: slot.textOrigin, withAttributes: attrs)
             }
             return true

@@ -130,6 +130,22 @@ import Testing
         await settle(0.2)
         #expect(counter.count == 0)
     }
+
+    /// 예약 대기 시간은 주입한 시계로 잰다. 실제 시계로 재면 과거 가짜 시각의 예약이 0초로 되풀이된다.
+    @Test func scheduleMeasuresDelayWithInjectedClock() async {
+        let (r, _, counter) = make()
+        defer { r.stop() }
+        let fake = Date(timeIntervalSince1970: 1_000_000)
+        r.now = { fake }
+        r.schedule(at: fake.addingTimeInterval(60))
+        await settle(0.2)
+        #expect(counter.count == 0, "가짜 시계 기준 60초 뒤이므로 아직 울리지 않음")
+        #expect(r.nextFireDate == fake.addingTimeInterval(60))
+
+        r.schedule(at: fake.addingTimeInterval(0.05))
+        await waitUntil { counter.count >= 1 }
+        #expect(counter.count == 1)
+    }
 }
 
 @MainActor @Suite struct RefreshCoordinatorTests {
@@ -139,6 +155,39 @@ import Testing
         func hit(_ services: [Service] = []) {
             count += 1
             batches.append(services)
+        }
+    }
+
+    final class TestClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Date
+        init(_ value: Date) { self.value = value }
+        var current: Date {
+            get { lock.withLock { value } }
+            set { lock.withLock { value = newValue } }
+        }
+    }
+
+    private actor RateLimitSwitch {
+        var claudeLimited = false
+        func set(_ limited: Bool) { claudeLimited = limited }
+    }
+
+    /// Claude만 스위치에 따라 429를 내고 나머지는 정상(75%)인 가짜 조회기.
+    private func makeRateLimitedRefresher(
+        clock: TestClock, counter: FetchCounter, limiter: RateLimitSwitch
+    ) -> QuotaRefresher {
+        QuotaRefresher(now: { clock.current }) { services in
+            await counter.hit(services)
+            let limited = await limiter.claudeLimited
+            return services.map { service in
+                if service == .claude, limited {
+                    return QuotaReading(
+                        service: .claude, status: .failed("HTTP 429"), fetchedAt: clock.current, isRateLimited: true)
+                }
+                return QuotaReading(
+                    service: service, status: .ok(remainingPercent: 75, resetsAt: nil), fetchedAt: clock.current)
+            }
         }
     }
 
@@ -201,7 +250,7 @@ import Testing
         #expect(updated < previousTime)
         #expect(updated == (await refresher.lastUpdated))
         let next = try #require(coordinator.autoRefresher.nextFireDate)
-        #expect(next.timeIntervalSince(updated) == TimeInterval(coordinator.model.intervalMinutes * 60))
+        #expect(abs(next.timeIntervalSince(updated) - TimeInterval(coordinator.model.intervalMinutes(for: .codex) * 60)) < 1.0)
     }
 
     @Test func lateResultWithLaterClockTimeDoesNotReplaceNewerReading() {
@@ -235,6 +284,7 @@ import Testing
     @Test func intervalChangeDuringRefreshAppliesAfterCompletion() async throws {
         let (defaults, suite) = makeDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["claude"], forKey: ServicePreferences.defaultsKey)
         let quotaRefresher = QuotaRefresher { _ in
             try? await Task.sleep(for: .milliseconds(80))
             return [QuotaReading(service: .claude, status: .ok(remainingPercent: 55, resetsAt: nil))]
@@ -245,15 +295,194 @@ import Testing
         defer { coordinator.stop() }
 
         coordinator.refresh()
-        coordinator.setInterval(minutes: 5)
-        #expect(coordinator.model.intervalMinutes == 5)
-        #expect(defaults.integer(forKey: RefreshPolicy.defaultsKey) == 5)
+        coordinator.setInterval(for: .claude, minutes: 1)
+        #expect(coordinator.model.intervalMinutes(for: .claude) == 1)
+        let saved = try #require(defaults.dictionary(forKey: RefreshPolicy.serviceIntervalsDefaultsKey) as? [String: Int])
+        #expect(saved["claude"] == 1)
         #expect(coordinator.autoRefresher.nextFireDate == nil, "조회 중에는 아직 다음 예약을 잡지 않음")
 
         await waitUntil { !coordinator.model.isRefreshing }
         let updated = try #require(coordinator.model.lastUpdated)
         let next = try #require(coordinator.autoRefresher.nextFireDate)
-        #expect(abs(next.timeIntervalSince(updated) - 5 * 60) < 1.0)
+        #expect(abs(next.timeIntervalSince(updated) - 1 * 60) < 1.0)
+    }
+
+    @Test func serviceSpecificDefaultIntervalsAndDueSelection() async {
+        final class Clock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: Date
+            init(_ value: Date) { self.value = value }
+            var current: Date {
+                get { lock.withLock { value } }
+                set { lock.withLock { value = newValue } }
+            }
+        }
+
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let clock = Clock(Date(timeIntervalSince1970: 10_000_000))
+        let counter = FetchCounter()
+        let refresher = QuotaRefresher(now: { clock.current }) { services in
+            await counter.hit(services)
+            return services.map {
+                QuotaReading(service: $0, status: .ok(remainingPercent: 80, resetsAt: nil), fetchedAt: clock.current)
+            }
+        }
+        let coordinator = RefreshCoordinator(refresher: refresher, defaults: defaults, center: NotificationCenter())
+        coordinator.now = { clock.current }
+        defer { coordinator.stop() }
+
+        #expect(coordinator.model.intervalMinutes(for: .codex) == 2)
+        #expect(coordinator.model.intervalMinutes(for: .claude) == 5)
+        #expect(coordinator.model.intervalMinutes(for: .antigravity) == 2)
+
+        // t=0: 최초 전체 조회
+        coordinator.refresh()
+        await waitUntil { !coordinator.model.isRefreshing }
+        #expect(await counter.batches == [[.codex, .claude, .antigravity]])
+
+        // t=+2분: Codex·Antigravity만 만기(Claude는 5분 주기라 스킵)
+        clock.current = clock.current.addingTimeInterval(2 * 60)
+        coordinator.refreshDueServices()
+        await waitUntil { !coordinator.model.isRefreshing }
+        #expect(await counter.batches.last == [.codex, .antigravity])
+
+        // t=+4분: Codex·Antigravity만 다시 만기(Claude는 아직 1분 남음)
+        clock.current = clock.current.addingTimeInterval(2 * 60)
+        coordinator.refreshDueServices()
+        await waitUntil { !coordinator.model.isRefreshing }
+        #expect(await counter.batches.last == [.codex, .antigravity])
+
+        // t=+5분(초기 기준): Claude만 만기(Codex·Antigravity는 t=+4에 갱신돼 아직 1분 남음)
+        clock.current = clock.current.addingTimeInterval(1 * 60)
+        coordinator.refreshDueServices()
+        await waitUntil { !coordinator.model.isRefreshing }
+        #expect(await counter.batches.last == [.claude])
+    }
+
+    @Test func rateLimitBackoffSkipsServiceAndResetsOnSuccess() async {
+        final class Clock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: Date
+            init(_ value: Date) { self.value = value }
+            var current: Date {
+                get { lock.withLock { value } }
+                set { lock.withLock { value = newValue } }
+            }
+        }
+        actor Mode {
+            var claudeRateLimited = true
+            func set(_ limited: Bool) { claudeRateLimited = limited }
+        }
+
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let clock = Clock(Date(timeIntervalSince1970: 20_000_000))
+        let mode = Mode()
+        let counter = FetchCounter()
+        let refresher = QuotaRefresher(now: { clock.current }) { services in
+            await counter.hit(services)
+            let limited = await mode.claudeRateLimited
+            return services.map { service in
+                if service == .claude, limited {
+                    return QuotaReading(
+                        service: .claude,
+                        status: .failed("HTTP 429"),
+                        fetchedAt: clock.current,
+                        isRateLimited: true
+                    )
+                }
+                return QuotaReading(service: service, status: .ok(remainingPercent: 75, resetsAt: nil), fetchedAt: clock.current)
+            }
+        }
+        let coordinator = RefreshCoordinator(refresher: refresher, defaults: defaults, center: NotificationCenter())
+        coordinator.now = { clock.current }
+        coordinator.setInterval(for: .claude, minutes: 2)
+        defer { coordinator.stop() }
+
+        // t=0: Claude 429 → 1차 백오프 5분
+        coordinator.refresh()
+        await waitUntil { !coordinator.model.isRefreshing }
+        #expect(coordinator.consecutiveRateLimits[.claude] == 1)
+        #expect(coordinator.backoffUntil[.claude] == clock.current.addingTimeInterval(5 * 60))
+
+        // t=+2분: Claude 간격은 2분이지만 5분 백오프 중이라 스킵, Codex·Antigravity만 조회
+        clock.current = clock.current.addingTimeInterval(2 * 60)
+        coordinator.refreshDueServices()
+        await waitUntil { !coordinator.model.isRefreshing }
+        #expect(await counter.batches.last == [.codex, .antigravity])
+
+        // t=+3분(잠자기 복귀): 백오프 중인 Claude는 여전히 스킵
+        clock.current = clock.current.addingTimeInterval(60)
+        coordinator.refreshAfterWake()
+        await waitUntil { !coordinator.model.isRefreshing }
+        #expect(await counter.batches.last == [.codex, .antigravity])
+
+        // t=+5분(초기 기준): 백오프 만료 → Claude 재시도 후 또 429 → 2차 백오프 10분
+        clock.current = clock.current.addingTimeInterval(2 * 60)
+        coordinator.refreshDueServices()
+        await waitUntil { !coordinator.model.isRefreshing }
+        #expect(await counter.batches.last == [.codex, .claude, .antigravity])
+        #expect(coordinator.consecutiveRateLimits[.claude] == 2)
+        #expect(coordinator.backoffUntil[.claude] == clock.current.addingTimeInterval(10 * 60))
+
+        // 수동 '지금 새로고침'은 백오프와 무관하게 허용되며 성공 시 백오프 초기화
+        await mode.set(false)
+        coordinator.refresh()
+        await waitUntil { !coordinator.model.isRefreshing }
+        #expect(coordinator.consecutiveRateLimits[.claude] == 0)
+        #expect(coordinator.backoffUntil[.claude] == nil)
+        #expect(coordinator.model.reading(for: .claude)?.status == .ok(remainingPercent: 75, resetsAt: nil))
+    }
+
+    @Test func transientFailureKeepsRecentOkThenExpiresAndNeedsLoginOverridesImmediately() {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let coordinator = RefreshCoordinator(defaults: defaults, center: NotificationCenter())
+        defer { coordinator.stop() }
+
+        let t0 = Date(timeIntervalSince1970: 30_000_000)
+        // 1) 정상 조회(82%)
+        coordinator.applyIfNewer(.init(
+            readings: [QuotaReading(service: .claude, status: .ok(remainingPercent: 82, resetsAt: nil), fetchedAt: t0)],
+            updatedAt: t0, sequence: 1
+        ))
+        #expect(coordinator.model.reading(for: .claude)?.status == .ok(remainingPercent: 82, resetsAt: nil))
+        #expect(coordinator.model.staleFailures[.claude] == nil)
+
+        // 2) 5분 뒤 429 발생 → 20분 이내이므로 메뉴바 82% 유지 + staleFailures 기록
+        let t5 = t0.addingTimeInterval(5 * 60)
+        let rateLimitText = "HTTP 429"
+        coordinator.applyIfNewer(.init(
+            readings: [QuotaReading(service: .claude, status: .failed(rateLimitText), fetchedAt: t5, isRateLimited: true)],
+            updatedAt: t5, sequence: 2
+        ))
+        #expect(coordinator.model.reading(for: .claude)?.status == .ok(remainingPercent: 82, resetsAt: nil))
+        #expect(coordinator.model.reading(for: .claude)?.fetchedAt == t0)
+        #expect(coordinator.model.staleFailures[.claude] == rateLimitText)
+
+        // 3) 21분 뒤에도 계속 실패 → 유효 시간(20분) 초과로 '-' 전환 및 staleFailures 해제
+        let t21 = t0.addingTimeInterval(21 * 60)
+        coordinator.applyIfNewer(.init(
+            readings: [QuotaReading(service: .claude, status: .failed(rateLimitText), fetchedAt: t21, isRateLimited: true)],
+            updatedAt: t21, sequence: 3
+        ))
+        #expect(coordinator.model.reading(for: .claude)?.status == .failed(rateLimitText))
+        #expect(coordinator.model.staleFailures[.claude] == nil)
+
+        // 4) 다시 정상 조회 후 1분 뒤 .needsLogin → 직전 값이 최신이어도 즉시 '?'로 덮어씀
+        let t22 = t0.addingTimeInterval(22 * 60)
+        coordinator.applyIfNewer(.init(
+            readings: [QuotaReading(service: .claude, status: .ok(remainingPercent: 90, resetsAt: nil), fetchedAt: t22)],
+            updatedAt: t22, sequence: 4
+        ))
+        let t23 = t0.addingTimeInterval(23 * 60)
+        coordinator.applyIfNewer(.init(
+            readings: [QuotaReading(service: .claude, status: .needsLogin("HTTP 401"), fetchedAt: t23)],
+            updatedAt: t23, sequence: 5
+        ))
+        #expect(coordinator.model.reading(for: .claude)?.status == .needsLogin("HTTP 401"))
+        #expect(coordinator.model.staleFailures[.claude] == nil)
     }
 
     @Test func sleepDuringRefreshSkipsScheduleAndWakeRefreshes() async {
@@ -261,14 +490,18 @@ import Testing
         defer { defaults.removePersistentDomain(forName: suite) }
         let center = NotificationCenter()
         let counter = FetchCounter()
-        let quotaRefresher = QuotaRefresher { services in
+        let clock = TestClock(Date())
+        let quotaRefresher = QuotaRefresher(now: { clock.current }) { services in
             await counter.hit(services)
             try? await Task.sleep(for: .milliseconds(80))
-            return [QuotaReading(service: .antigravity, status: .ok(remainingPercent: 80, resetsAt: nil))]
+            return services.map {
+                QuotaReading(service: $0, status: .ok(remainingPercent: 80, resetsAt: nil), fetchedAt: clock.current)
+            }
         }
         let coordinator = RefreshCoordinator(
             refresher: quotaRefresher, defaults: defaults, center: center, wakeDelay: 0.1
         )
+        coordinator.now = { clock.current }
         coordinator.autoRefresher.start()
         defer { coordinator.stop() }
 
@@ -278,6 +511,7 @@ import Testing
         #expect(coordinator.autoRefresher.nextFireDate == nil, "잠든 동안에는 예약하지 않음")
         #expect(await counter.count == 1)
 
+        clock.current = clock.current.addingTimeInterval(2 * 60)  // 2분 잠들었다 깨어남
         center.post(name: NSWorkspace.didWakeNotification, object: nil)
         await waitUntil { !coordinator.model.isRefreshing && coordinator.autoRefresher.nextFireDate != nil }
         #expect(await counter.count == 2)
@@ -421,6 +655,156 @@ import Testing
         #expect(coordinator.model.readings.map(\.service) == [.codex, .claude, .antigravity])
         #expect(coordinator.model.lastUpdated == fullUpdate, "일부만 조회했으므로 마지막 갱신 시각은 그대로")
         #expect(coordinator.autoRefresher.nextFireDate == fullNext, "다음 자동 갱신은 전체 조회 기준 그대로")
+    }
+
+    /// 직전 값 유지 기한(마지막 정상 조회 + 20분)이 되면 다음 조회를 기다리지 않고 `-`로 바꾼다.
+    @Test func staleReadingTurnsToFailureAtLimitWithoutFetching() async {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["claude"], forKey: ServicePreferences.defaultsKey)
+        let clock = TestClock(Date(timeIntervalSince1970: 40_000_000))
+        let counter = FetchCounter()
+        let limiter = RateLimitSwitch()
+        let refresher = makeRateLimitedRefresher(clock: clock, counter: counter, limiter: limiter)
+        let coordinator = RefreshCoordinator(refresher: refresher, defaults: defaults, center: NotificationCenter())
+        coordinator.now = { clock.current }
+        defer { coordinator.stop() }
+        let t0 = clock.current
+
+        coordinator.refresh()
+        await waitUntil { !coordinator.model.isRefreshing }
+
+        // +18분 수동 새로고침에서 429 → 75% 유지. 다음 조회(+23분)보다 유지 기한(+20분)이 먼저 예약된다.
+        await limiter.set(true)
+        clock.current = t0.addingTimeInterval(18 * 60)
+        coordinator.refresh()
+        await waitUntil { !coordinator.model.isRefreshing }
+        #expect(coordinator.model.reading(for: .claude)?.status == .ok(remainingPercent: 75, resetsAt: nil))
+        #expect(coordinator.model.staleFailures[.claude] == "HTTP 429")
+        #expect(coordinator.autoRefresher.nextFireDate == t0.addingTimeInterval(20 * 60))
+
+        // +20분 타이머: 조회 없이 '-'로 바꾸고 다음 예약은 백오프가 끝나는 +23분
+        clock.current = t0.addingTimeInterval(20 * 60)
+        let fetchesBefore = await counter.batches.count
+        coordinator.refreshDueServices()
+        #expect(await counter.batches.count == fetchesBefore)
+        #expect(coordinator.model.reading(for: .claude)?.status == .failed("HTTP 429"))
+        #expect(coordinator.model.staleFailures[.claude] == nil)
+        #expect(coordinator.autoRefresher.nextFireDate == t0.addingTimeInterval(23 * 60))
+    }
+
+    /// 5시간 창 초기화 시각이 지나면 옛 %는 틀린 값이므로 유지하지 않는다(다른 서비스 결과가 올 때도 확인).
+    @Test func staleReadingIsDroppedOnceWindowResets() {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let coordinator = RefreshCoordinator(defaults: defaults, center: NotificationCenter())
+        defer { coordinator.stop() }
+        let t0 = Date(timeIntervalSince1970: 30_000_000)
+        func failed(_ at: Date) -> QuotaReading {
+            QuotaReading(service: .claude, status: .failed("HTTP 429"), fetchedAt: at, isRateLimited: true)
+        }
+
+        // 초기화(+1분)가 이미 지난 뒤 429 → 유지하지 않고 바로 '-'
+        coordinator.applyIfNewer(.init(
+            readings: [QuotaReading(service: .claude, status: .ok(remainingPercent: 3, resetsAt: t0.addingTimeInterval(60)), fetchedAt: t0)],
+            updatedAt: t0, sequence: 1))
+        coordinator.applyIfNewer(.init(readings: [failed(t0.addingTimeInterval(300))], updatedAt: t0.addingTimeInterval(300), sequence: 2))
+        #expect(coordinator.model.reading(for: .claude)?.status == .failed("HTTP 429"))
+        #expect(coordinator.model.staleFailures[.claude] == nil)
+
+        // 초기화(+20분 전인 +15분) 전 429 → 유지, 초기화 뒤 다른 서비스 결과가 오면 Claude도 '-'
+        let t1 = t0.addingTimeInterval(3600)
+        coordinator.applyIfNewer(.init(
+            readings: [QuotaReading(service: .claude, status: .ok(remainingPercent: 3, resetsAt: t1.addingTimeInterval(15 * 60)), fetchedAt: t1)],
+            updatedAt: t1, sequence: 3))
+        coordinator.applyIfNewer(.init(readings: [failed(t1.addingTimeInterval(300))], updatedAt: t1.addingTimeInterval(300), sequence: 4))
+        #expect(coordinator.model.staleFailures[.claude] == "HTTP 429")
+        let t16 = t1.addingTimeInterval(16 * 60)
+        coordinator.applyIfNewer(.init(
+            readings: [QuotaReading(service: .codex, status: .ok(remainingPercent: 50, resetsAt: nil), fetchedAt: t16)],
+            updatedAt: t16, sequence: 5))
+        #expect(coordinator.model.reading(for: .claude)?.status == .failed("HTTP 429"))
+        #expect(coordinator.model.staleFailures[.claude] == nil)
+    }
+
+    /// 429 백오프 중인 서비스를 껐다 켜면 다시 조회하지 않고(백오프 연장 방지) 끄기 전 표시를 되살린다.
+    @Test func reenablingBackedOffServiceRestoresWithoutFetching() async {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let clock = TestClock(Date())
+        let counter = FetchCounter()
+        let limiter = RateLimitSwitch()
+        let refresher = makeRateLimitedRefresher(clock: clock, counter: counter, limiter: limiter)
+        let coordinator = RefreshCoordinator(refresher: refresher, defaults: defaults, center: NotificationCenter())
+        coordinator.now = { clock.current }
+        defer { coordinator.stop() }
+
+        coordinator.refresh()
+        await waitUntil { !coordinator.model.isRefreshing }
+        await limiter.set(true)
+        clock.current = clock.current.addingTimeInterval(60)
+        coordinator.refresh()
+        await waitUntil { !coordinator.model.isRefreshing }
+        #expect(coordinator.consecutiveRateLimits[.claude] == 1)
+        #expect(coordinator.model.staleFailures[.claude] == "HTTP 429")
+
+        coordinator.setService(.claude, enabled: false)
+        #expect(coordinator.model.reading(for: .claude) == nil)
+        #expect(coordinator.model.staleFailures[.claude] == nil)
+        coordinator.setService(.claude, enabled: true)
+        await waitUntil { !coordinator.model.isRefreshing }
+
+        #expect(await counter.batches.count == 2, "백오프 중에는 다시 켜도 조회하지 않음")
+        #expect(coordinator.consecutiveRateLimits[.claude] == 1)
+        #expect(coordinator.model.readings.map(\.service) == [.codex, .claude, .antigravity])
+        #expect(coordinator.model.reading(for: .claude)?.status == .ok(remainingPercent: 75, resetsAt: nil))
+        #expect(coordinator.model.staleFailures[.claude] == "HTTP 429")
+        #expect(coordinator.autoRefresher.nextFireDate != nil)
+    }
+
+    /// 잠자기 복귀 때 1분 안에 조회한 서비스는 건너뛴다(짧은 잠자기 뒤 연속 호출로 429가 나는 것을 막음).
+    @Test func wakeSkipsServicesAttemptedWithinAMinute() async {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let clock = TestClock(Date(timeIntervalSince1970: 50_000_000))
+        let counter = FetchCounter()
+        let refresher = makeRateLimitedRefresher(clock: clock, counter: counter, limiter: RateLimitSwitch())
+        let coordinator = RefreshCoordinator(refresher: refresher, defaults: defaults, center: NotificationCenter())
+        coordinator.now = { clock.current }
+        defer { coordinator.stop() }
+        let t0 = clock.current
+
+        coordinator.refresh()
+        await waitUntil { !coordinator.model.isRefreshing }
+
+        clock.current = t0.addingTimeInterval(30)
+        coordinator.refreshAfterWake()
+        await waitUntil { !coordinator.model.isRefreshing }
+        #expect(await counter.batches.count == 1, "30초 전에 조회했으므로 다시 부르지 않음")
+        #expect(coordinator.autoRefresher.nextFireDate == t0.addingTimeInterval(2 * 60))
+
+        clock.current = t0.addingTimeInterval(90)
+        coordinator.refreshAfterWake()
+        await waitUntil { !coordinator.model.isRefreshing }
+        #expect(await counter.batches.last == [.codex, .claude, .antigravity])
+    }
+
+    /// 가짜 시계가 과거여도 자동 갱신 타이머가 0초로 되풀이되지 않는다(시험이 부르지 않은 조회가 생기지 않음).
+    @Test func fakeClockDoesNotTriggerUnrequestedRefreshes() async {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let clock = TestClock(Date(timeIntervalSince1970: 20_000_000))
+        let counter = FetchCounter()
+        let refresher = makeRateLimitedRefresher(clock: clock, counter: counter, limiter: RateLimitSwitch())
+        let coordinator = RefreshCoordinator(refresher: refresher, defaults: defaults, center: NotificationCenter())
+        coordinator.now = { clock.current }
+        defer { coordinator.stop() }
+
+        coordinator.refresh()
+        await waitUntil { !coordinator.model.isRefreshing }
+        clock.current = clock.current.addingTimeInterval(2 * 60)
+        try? await Task.sleep(for: .milliseconds(200))
+        #expect(await counter.batches.count == 1)
     }
 }
 

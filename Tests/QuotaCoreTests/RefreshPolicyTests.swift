@@ -6,6 +6,84 @@ import Testing
     @Test func defaultIsTwoMinutes() {
         #expect(RefreshPolicy.defaultMinutes == 2)
         #expect(RefreshPolicy.intervalChoices == [1, 2, 5])
+        #expect(RefreshPolicy.defaultMinutes(for: .codex) == 2)
+        #expect(RefreshPolicy.defaultMinutes(for: .claude) == 5)
+        #expect(RefreshPolicy.defaultMinutes(for: .antigravity) == 2)
+    }
+
+    @Test func sanitizesPerServiceIntervalsAndMigratesLegacy() {
+        // 미설정 시 서비스별 기본값
+        #expect(RefreshPolicy.sanitizedIntervals(stored: nil, legacyStored: nil)
+            == [.codex: 2, .claude: 5, .antigravity: 2])
+
+        // 새 키가 있으면 서비스별 검증(손상된 항목만 해당 서비스 기본값으로 복구)
+        let stored: [String: Any] = ["codex": 1, "claude": 99, "antigravity": "bad"]
+        #expect(RefreshPolicy.sanitizedIntervals(stored: stored, legacyStored: 5)
+            == [.codex: 1, .claude: 5, .antigravity: 2])
+
+        // 옛 단일 키(2분) 마이그레이션: Codex·Antigravity는 2분, Claude는 429 완화를 위해 최소 5분
+        #expect(RefreshPolicy.sanitizedIntervals(stored: nil, legacyStored: NSNumber(value: 2))
+            == [.codex: 2, .claude: 5, .antigravity: 2])
+        #expect(RefreshPolicy.sanitizedIntervals(stored: nil, legacyStored: NSNumber(value: 1))
+            == [.codex: 1, .claude: 5, .antigravity: 1])
+        #expect(RefreshPolicy.sanitizedIntervals(stored: nil, legacyStored: NSNumber(value: 5))
+            == [.codex: 5, .claude: 5, .antigravity: 5])
+
+        // 인코딩은 항상 세 서비스 모두 포함하며 잘못된 값은 기본값으로 보정
+        let encoded = RefreshPolicy.encodedIntervals([.codex: 1, .claude: 99])
+        #expect(encoded == ["codex": 1, "claude": 5, "antigravity": 2])
+    }
+
+    @Test func rateLimitBackoffStepsAndStaleFallbackLimit() {
+        #expect(RefreshPolicy.rateLimitBackoff(consecutiveCount: 0) == 0)
+        #expect(RefreshPolicy.rateLimitBackoff(consecutiveCount: 1) == 5 * 60)
+        #expect(RefreshPolicy.rateLimitBackoff(consecutiveCount: 2) == 10 * 60)
+        #expect(RefreshPolicy.rateLimitBackoff(consecutiveCount: 3) == 15 * 60)
+        #expect(RefreshPolicy.rateLimitBackoff(consecutiveCount: 9) == 15 * 60)
+
+        let t0 = Date(timeIntervalSince1970: 2_000_000)
+        #expect(RefreshPolicy.canKeepStaleReading(fetchedAt: t0, now: t0))
+        #expect(RefreshPolicy.canKeepStaleReading(fetchedAt: t0, now: t0.addingTimeInterval(20 * 60)))
+        #expect(!RefreshPolicy.canKeepStaleReading(fetchedAt: t0, now: t0.addingTimeInterval(20 * 60 + 1)))
+        // 시계가 뒤로 간 경우(fetchedAt이 미래)는 유지하지 않음
+        #expect(!RefreshPolicy.canKeepStaleReading(fetchedAt: t0.addingTimeInterval(60), now: t0))
+    }
+
+    @Test func staleReadingIsNotKeptPastWindowReset() {
+        let t0 = Date(timeIntervalSince1970: 2_000_000)
+        let reset = t0.addingTimeInterval(60)
+        // 창 초기화 전에는 유지, 초기화 시각이 지나면 옛 %는 틀린 값이므로 유지하지 않음
+        #expect(RefreshPolicy.canKeepStaleReading(fetchedAt: t0, resetsAt: reset, now: t0.addingTimeInterval(30)))
+        #expect(!RefreshPolicy.canKeepStaleReading(fetchedAt: t0, resetsAt: reset, now: reset))
+        #expect(!RefreshPolicy.canKeepStaleReading(fetchedAt: t0, resetsAt: reset, now: t0.addingTimeInterval(5 * 60)))
+        // 유지 기한: 20분과 초기화 시각 중 이른 쪽
+        #expect(RefreshPolicy.staleExpiry(fetchedAt: t0, resetsAt: nil) == t0.addingTimeInterval(20 * 60))
+        #expect(RefreshPolicy.staleExpiry(fetchedAt: t0, resetsAt: reset) == reset)
+        #expect(RefreshPolicy.staleExpiry(fetchedAt: t0, resetsAt: t0.addingTimeInterval(3600))
+            == t0.addingTimeInterval(20 * 60))
+    }
+
+    @Test func nextServiceRefreshRespectsBackoffAndClampsClockRollback() {
+        let now = Date(timeIntervalSince1970: 3_000_000)
+        let last = now.addingTimeInterval(-60)
+        // 일반 주기는 1분 뒤지만 백오프가 4분 뒤면 4분 뒤를 택함
+        #expect(
+            RefreshPolicy.nextServiceRefresh(
+                lastUpdated: last,
+                minutes: 2,
+                backoffUntil: now.addingTimeInterval(240),
+                now: now
+            ) == now.addingTimeInterval(240)
+        )
+        // 시계가 뒤로 가 백오프 시각이 비정상적으로 멀어도 최대 백오프(15분)를 넘지 않음
+        #expect(
+            RefreshPolicy.nextServiceRefresh(
+                lastUpdated: last,
+                minutes: 2,
+                backoffUntil: now.addingTimeInterval(7200),
+                now: now
+            ) == now.addingTimeInterval(15 * 60)
+        )
     }
 
     @Test func sanitizesStoredValue() {

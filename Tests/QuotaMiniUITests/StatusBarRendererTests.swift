@@ -22,7 +22,7 @@ import Testing
             // 앞 숫자 끝 → 다음 로고 시작 = itemGap
             let gap = b.iconRect.minX - (a.textOrigin.x + a.textWidth)
             #expect(abs(gap - StatusBarRenderer.itemGap) < 0.001)
-            #expect(gap <= 5, "촘촘해야 함")
+            #expect(gap >= 5 && gap <= 7, "100% 뒤에서도 구분되면서 촘촘해야 함")
         }
         for s in layout.slots {
             #expect(abs(s.textOrigin.x - s.iconRect.maxX - StatusBarRenderer.iconToText) < 0.001)
@@ -81,6 +81,20 @@ import Testing
             #expect(image != nil, "\(s) 로고를 읽지 못함")
             #expect(image?.size == CGSize(width: 100, height: 100))
         }
+    }
+
+    @Test func antigravityIconAppliesOpticalScaleCenteredInSlot() {
+        let slotRect = CGRect(x: 10, y: 4, width: StatusBarRenderer.iconSize, height: StatusBarRenderer.iconSize)
+        let codexRect = StatusBarRenderer.iconDrawRect(for: .codex, in: slotRect)
+        let claudeRect = StatusBarRenderer.iconDrawRect(for: .claude, in: slotRect)
+        let agyRect = StatusBarRenderer.iconDrawRect(for: .antigravity, in: slotRect)
+
+        #expect(codexRect == slotRect)
+        #expect(claudeRect == slotRect)
+        #expect(agyRect.width < slotRect.width)
+        #expect(agyRect.height < slotRect.height)
+        #expect(abs(agyRect.midX - slotRect.midX) < 0.001)
+        #expect(abs(agyRect.midY - slotRect.midY) < 0.001)
     }
 
     @MainActor @Test func previewPNGHasTwoBandsAt2x() throws {

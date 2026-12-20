@@ -43,10 +43,14 @@ import Testing
         let en = try #require(UIL10n.lprojBundle(for: "en"))
         let ko = try #require(UIL10n.lprojBundle(for: "ko"))
 
-        #expect(UIL10n.string("popover.auto_refresh", bundle: en) == "Auto Refresh")
-        #expect(UIL10n.string("popover.auto_refresh", bundle: ko) == "자동 갱신")
+        #expect(UIL10n.string("popover.auto_refresh_minutes", bundle: en) == "Auto Refresh (min)")
+        #expect(UIL10n.string("popover.auto_refresh_minutes", bundle: ko) == "자동 갱신 (분)")
         #expect(UIL10n.format("popover.interval_minutes", bundle: en, 2) == "2m")
         #expect(UIL10n.format("popover.interval_minutes", bundle: ko, 2) == "2분")
+        #expect(UIL10n.format("popover.status.stale_recent", bundle: en, "Rate limited (429)") == "Rate limited (429) · last reading")
+        #expect(UIL10n.format("popover.status.stale_recent", bundle: ko, "요청 제한(429)") == "요청 제한(429) · 직전 값")
+        #expect(UIL10n.format("popover.status.stale_minutes", bundle: en, "Rate limited (429)", 5) == "Rate limited (429) · 5m ago")
+        #expect(UIL10n.format("popover.status.stale_minutes", bundle: ko, "요청 제한(429)", 5) == "요청 제한(429) · 5분 전 값")
         #expect(UIL10n.format("login_item.register_failed", bundle: en, 1) == "Could not enable (code 1)")
         #expect(UIL10n.format("login_item.register_failed", bundle: ko, 1) == "등록하지 못했습니다 (코드 1)")
     }

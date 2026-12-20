@@ -25,6 +25,7 @@ public actor QuotaRefresher {
     }
 
     private let fetch: Fetch
+    private let now: @Sendable () -> Date
     private var inFlight: [InFlight] = []
     private var nextTaskID: UInt64 = 0
     private var sequence: UInt64 = 0
@@ -32,6 +33,15 @@ public actor QuotaRefresher {
     public private(set) var lastUpdated: Date?
 
     public init(fetch: @escaping Fetch = { await QuotaFetcher.fetchAll(services: $0) }) {
+        self.now = Date.init
+        self.fetch = fetch
+    }
+
+    public init(
+        now: @escaping @Sendable () -> Date,
+        fetch: @escaping Fetch = { await QuotaFetcher.fetchAll(services: $0) }
+    ) {
+        self.now = now
         self.fetch = fetch
     }
 
@@ -87,7 +97,7 @@ public actor QuotaRefresher {
     }
 
     private func publish(_ readings: [QuotaReading]) -> Snapshot {
-        let updatedAt = Date()
+        let updatedAt = now()
         sequence += 1
         latest = readings
         lastUpdated = updatedAt

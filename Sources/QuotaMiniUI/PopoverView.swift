@@ -10,8 +10,10 @@ import SwiftUI
     public var enabledServices: [Service] = ServicePreferences.defaultServices
     public var lastUpdated: Date?
     public var isRefreshing = false
-    /// 자동 갱신 간격(분). `RefreshPolicy.intervalChoices` 중 하나.
-    public var intervalMinutes = RefreshPolicy.defaultMinutes
+    /// 서비스별 자동 갱신 간격(분). 기본: Codex 2 · Claude 5 · Antigravity 2.
+    public var intervalMinutesByService: [Service: Int] = RefreshPolicy.defaultIntervals
+    /// 일시 오류로 직전 정상 값을 유지 중인 서비스의 오류 사유.
+    public var staleFailures: [Service: String] = [:]
     /// `로그인 시 자동 실행` 줄의 표시(팝오버를 열 때마다 다시 읽음).
     var launchAtLogin = LaunchAtLoginPresentation.hidden
     public init() {}
@@ -19,21 +21,25 @@ import SwiftUI
     func reading(for service: Service) -> QuotaReading? {
         readings.first { $0.service == service }
     }
+
+    public func intervalMinutes(for service: Service) -> Int {
+        intervalMinutesByService[service] ?? RefreshPolicy.defaultMinutes(for: service)
+    }
 }
 
-/// 클릭하면 뜨는 작은 창: 활성 서비스별 남은 양·초기화까지 남은 시간, 재승인, 표시 선택, 자동 갱신 간격, 로그인 자동 실행, 새로고침·종료.
+/// 클릭하면 뜨는 작은 창: 활성 서비스별 남은 양·초기화까지 남은 시간, 재승인, 표시 선택, 서비스별 자동 갱신 간격, 로그인 자동 실행, 새로고침·종료.
 struct PopoverView: View {
     let model: QuotaModel
     let onRefresh: () -> Void
     let onQuit: () -> Void
-    var onSetInterval: (Int) -> Void = { _ in }
+    var onSetInterval: (Service, Int) -> Void = { _, _ in }
     var onLogin: (Service) -> Void = { _ in }
     var onSetServiceEnabled: (Service, Bool) -> Void = { _, _ in }
     var onSetLaunchAtLogin: (Bool) -> Void = { _ in }
     var onOpenLoginItemSettings: () -> Void = {}
 
     var body: some View {
-        // 초기화까지 남은 시간 문구가 열려 있는 동안에도 맞도록 30초마다 다시 그린다.
+        // 초기화까지 남은 시간 및 직전 값 경과 문구가 열려 있는 동안에도 맞도록 30초마다 다시 그린다.
         TimelineView(.periodic(from: .now, by: 30)) { context in
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(model.enabledServices, id: \.self) { service in
@@ -49,14 +55,16 @@ struct PopoverView: View {
                             serviceChip(service)
                         }
                     }
-                }
-                Picker(UIL10n.string("popover.auto_refresh"), selection: Binding(get: { model.intervalMinutes }, set: { onSetInterval($0) })) {
-                    ForEach(RefreshPolicy.intervalChoices, id: \.self) {
-                        Text(UIL10n.format("popover.interval_minutes", $0)).tag($0)
+                    Text(UIL10n.string("popover.auto_refresh_minutes"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 2)
+                    HStack(spacing: 6) {
+                        ForEach(Service.allCases, id: \.self) { service in
+                            intervalControl(service)
+                        }
                     }
                 }
-                .pickerStyle(.segmented)
-                .accessibilityIdentifier("interval")
                 Toggle(UIL10n.string("popover.launch_at_login"), isOn: Binding(
                     get: { model.launchAtLogin.isOn }, set: { onSetLaunchAtLogin($0) }))
                     .disabled(!model.launchAtLogin.isAvailable)
@@ -90,12 +98,13 @@ struct PopoverView: View {
                 }
             }
             .padding(14)
-            .frame(width: 280)
+            .frame(width: 300)
         }
     }
 
     private func row(_ service: Service, now: Date) -> some View {
-        let status = model.reading(for: service)?.status
+        let reading = model.reading(for: service)
+        let status = reading?.status
         return HStack(alignment: .firstTextBaseline, spacing: 8) {
             icon(service)
             VStack(alignment: .leading, spacing: 2) {
@@ -106,7 +115,7 @@ struct PopoverView: View {
                         .monospacedDigit()
                         .fontWeight(.semibold)
                 }
-                Text(detail(status, now: now))
+                Text(detail(for: service, reading: reading, now: now))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if case .needsLogin = status {
@@ -135,9 +144,10 @@ struct PopoverView: View {
                     .font(.caption)
                     .fontWeight(isOn ? .medium : .regular)
                     .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .minimumScaleFactor(0.9)
             }
-            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 4)
             .padding(.vertical, 4)
             .foregroundStyle(isOn ? Color.primary : Color.secondary)
             .background(
@@ -148,6 +158,7 @@ struct PopoverView: View {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .strokeBorder(isOn ? activeTint.opacity(isLastEnabled ? 0.40 : 0.55) : Color.secondary.opacity(0.22), lineWidth: 1)
             )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(.plain)
         .disabled(isLastEnabled)
@@ -156,22 +167,79 @@ struct PopoverView: View {
         .accessibilityAddTraits(isOn ? [.isSelected] : [])
     }
 
+    private func intervalControl(_ service: Service) -> some View {
+        let isOn = model.enabledServices.contains(service)
+        let selected = model.intervalMinutes(for: service)
+        let activeTint = Color(nsColor: .controlAccentColor)
+        return HStack(spacing: 1) {
+            ForEach(RefreshPolicy.intervalChoices, id: \.self) { minutes in
+                let isSelected = selected == minutes
+                Button {
+                    onSetInterval(service, minutes)
+                } label: {
+                    Text("\(minutes)")
+                        .font(.caption2.monospacedDigit())
+                        .fontWeight(isSelected ? .semibold : .regular)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
+                        .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(isSelected ? activeTint.opacity(0.22) : Color.clear)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .strokeBorder(isSelected ? activeTint.opacity(0.45) : Color.clear, lineWidth: 0.75)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("interval-\(service.rawValue)-\(minutes)")
+                .accessibilityLabel("\(service.displayName) \(UIL10n.format("popover.interval_minutes", minutes))")
+                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+            }
+        }
+        .padding(1.5)
+        .frame(maxWidth: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color.secondary.opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(Color.secondary.opacity(0.18), lineWidth: 1)
+        )
+        .disabled(!isOn)
+        .opacity(isOn ? 1 : 0.4)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("interval-\(service.rawValue)")
+    }
+
     @ViewBuilder private func icon(_ service: Service) -> some View {
         if let image = ServiceIcons.image(for: service) {
+            let scaled = 15 * ServiceIcons.opticalScale(for: service)
             Image(nsImage: image)
                 .renderingMode(.template)
                 .resizable()
+                .frame(width: scaled, height: scaled)
                 .frame(width: 15, height: 15)
                 .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 2 }
         }
     }
 
-    private func detail(_ status: QuotaStatus?, now: Date) -> String {
-        switch status {
-        case let .ok(_, reset): QuotaFetcher.resetText(reset, now: now)
-        case let .needsLogin(why): UIL10n.format("popover.status.needs_login", why)
-        case let .failed(why): UIL10n.format("popover.status.failed", why)
-        case nil: UIL10n.string("popover.status.checking")
+    private func detail(for service: Service, reading: QuotaReading?, now: Date) -> String {
+        guard let reading else { return UIL10n.string("popover.status.checking") }
+        switch reading.status {
+        case let .ok(_, reset):
+            if let staleReason = model.staleFailures[service] {
+                let elapsedMinutes = max(0, Int(now.timeIntervalSince(reading.fetchedAt) / 60))
+                return elapsedMinutes < 1
+                    ? UIL10n.format("popover.status.stale_recent", staleReason)
+                    : UIL10n.format("popover.status.stale_minutes", staleReason, elapsedMinutes)
+            }
+            return QuotaFetcher.resetText(reset, now: now)
+        case let .needsLogin(why): return UIL10n.format("popover.status.needs_login", why)
+        case let .failed(why): return UIL10n.format("popover.status.failed", why)
         }
     }
 

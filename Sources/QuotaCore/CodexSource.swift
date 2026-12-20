@@ -67,7 +67,9 @@ public enum CodexSource {
     }
 
     public static func fetch(session: URLSession? = nil, now: Date = Date()) async -> QuotaReading {
-        func reading(_ s: QuotaStatus) -> QuotaReading { QuotaReading(service: .codex, status: s) }
+        func reading(_ s: QuotaStatus, rateLimited: Bool = false) -> QuotaReading {
+            QuotaReading(service: .codex, status: s, isRateLimited: rateLimited)
+        }
         guard let data = try? Data(contentsOf: authFileURL()), let cred = parseCredential(data)
         else { return reading(.needsLogin(CoreL10n.string("codex.no_login"))) }
         if let exp = cred.expiresAt, exp <= now { return reading(.needsLogin(CoreL10n.string("error.token_expired"))) }
@@ -84,7 +86,7 @@ public enum CodexSource {
             switch code {
             case 200: return reading(parseUsage(body))
             case 401, 403: return reading(.needsLogin(CoreL10n.format("error.auth_rejected", code)))
-            case 429: return reading(.failed(CoreL10n.string("error.rate_limited")))
+            case 429: return reading(.failed(CoreL10n.string("error.rate_limited")), rateLimited: true)
             default: return reading(.failed(httpFailure(code)))
             }
         } catch {

@@ -1,7 +1,7 @@
 /* Popover */
 "popover.show_services" = "Show";
 "popover.keep_one_service" = "At least one service must stay enabled";
-"popover.auto_refresh" = "Auto Refresh";
+"popover.auto_refresh_minutes" = "Auto Refresh (min)";
 "popover.interval_minutes" = "%dm";
 "popover.launch_at_login" = "Launch at Login";
 "popover.open_login_items" = "Open Login Items Settings";
@@ -11,6 +11,8 @@
 "popover.sign_in_again" = "Sign In Again";
 "popover.status.needs_login" = "Sign-in required · %@";
 "popover.status.failed" = "Failed · %@";
+"popover.status.stale_recent" = "%@ · last reading";
+"popover.status.stale_minutes" = "%@ · %dm ago";
 "popover.status.checking" = "Checking…";
 "popover.last_updated.none" = "Not updated yet";
 "popover.last_updated.at" = "Updated %@";

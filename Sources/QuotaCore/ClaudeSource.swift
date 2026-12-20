@@ -75,7 +75,9 @@ public enum ClaudeSource {
     }
 
     public static func fetch(session: URLSession? = nil, now: Date = Date()) async -> QuotaReading {
-        func reading(_ s: QuotaStatus) -> QuotaReading { QuotaReading(service: .claude, status: s) }
+        func reading(_ s: QuotaStatus, rateLimited: Bool = false) -> QuotaReading {
+            QuotaReading(service: .claude, status: s, isRateLimited: rateLimited)
+        }
         let cred: Credential
         switch await loadCredential() {
         case let .found(c): cred = c
@@ -96,7 +98,7 @@ public enum ClaudeSource {
             switch code {
             case 200: return reading(parseUsage(data))
             case 401: return reading(.needsLogin(CoreL10n.format("error.auth_rejected", 401)))
-            case 429: return reading(.failed(CoreL10n.string("error.rate_limited")))
+            case 429: return reading(.failed(CoreL10n.string("error.rate_limited")), rateLimited: true)
             default: return reading(.failed(httpFailure(code)))
             }
         } catch {
