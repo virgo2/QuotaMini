@@ -20,6 +20,10 @@
 "claude.keychain_failed" = "키체인 조회 실패(종료 코드 %d)";
 "claude.keychain_timeout" = "키체인 응답 시간 초과";
 "claude.keychain_launch_failed" = "키체인 실행 실패";
+"claude.refresh_timeout" = "토큰 갱신 시간 초과";
+"claude.refresh_failed" = "토큰 갱신 실행 실패";
+"claude.refresh_pending" = "토큰 갱신 안 됨";
+"claude.cli_outdated" = "토큰 만료, Claude Code 업데이트 필요";
 
 /* Antigravity */
 "agy.not_json" = "JSON 아님";

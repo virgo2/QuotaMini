@@ -48,10 +48,15 @@ item. The prompt may name `security`, the system tool QuotaMini uses to read it.
 **Always Allow** so you aren't asked again, or **Deny** and hide Claude.
 
 ## How it works and privacy
-QuotaMini only **reads** the sign-in data that each CLI already stores. It never refreshes or
-modifies tokens, so it cannot sign you out of a CLI, and it sends each token only to that
-provider's own usage endpoint. When a token has expired, QuotaMini shows `?` and offers to run
-that CLI's login command for you.
+QuotaMini only **reads** the sign-in data that each CLI already stores. The app never modifies
+tokens itself, and it sends each token only to that provider's own usage endpoint. When a sign-in
+has fully expired, QuotaMini shows `?` and offers to run that CLI's login command for you.
+
+Claude's access token lasts only about 8 hours. When it has expired but the refresh token is still
+valid, QuotaMini runs `claude auth status` so that Claude Code refreshes the token itself. It does
+this only when Anthropic's server is reachable and Claude Code is 2.1.317 or later (older versions
+could sign you out during a slow refresh). In rare cases, such as a very slow sign-in server,
+Claude Code may exit before saving the new token, and you may need to sign in again.
 
 | Service | Sign-in data (read only) | Request |
 |---|---|---|
@@ -60,7 +65,9 @@ that CLI's login command for you.
 | Antigravity | handled by `agy` itself | runs `agy usage --json` (Gemini 5-hour window) |
 
 - QuotaMini itself contacts only the two endpoints above, using an ephemeral session (no cookies
-  or cache). Antigravity's network traffic is handled by `agy`.
+  or cache). The one exception is a connection check to `https://api.anthropic.com/`, sent without
+  a token before asking Claude Code to refresh. Token refreshes are handled by `claude`, and
+  Antigravity's network traffic by `agy`.
 - QuotaMini has no analytics or telemetry and runs no servers of its own.
 - Tokens and response bodies are never written to logs or shown in error messages (HTTP status
   codes only).

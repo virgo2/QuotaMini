@@ -20,6 +20,10 @@
 "claude.keychain_failed" = "Keychain lookup failed (exit %d)";
 "claude.keychain_timeout" = "Keychain lookup timed out";
 "claude.keychain_launch_failed" = "Failed to run Keychain lookup";
+"claude.refresh_timeout" = "Token refresh timed out";
+"claude.refresh_failed" = "Failed to run token refresh";
+"claude.refresh_pending" = "Token not refreshed yet";
+"claude.cli_outdated" = "Token expired, update Claude Code";
 
 /* Antigravity */
 "agy.not_json" = "Invalid JSON response";

@@ -6,8 +6,16 @@
 | 서비스 | 로그인 정보(읽기만) | 조회 | 쓰는 값 |
 |---|---|---|---|
 | Codex | `~/.codex/auth.json` → `tokens.access_token`, `tokens.account_id` (`CODEX_HOME` 우선) | `GET https://chatgpt.com/backend-api/wham/usage` + `Authorization: Bearer`, `ChatGPT-Account-Id` | `rate_limit.primary_window`/`secondary_window` 중 `limit_window_seconds == 18000`인 창의 `used_percent`, `reset_at`(epoch 초) |
-| Claude | 키체인 `Claude Code-credentials` (`/usr/bin/security find-generic-password -w`) → `claudeAiOauth.accessToken`, `expiresAt`(ms). 없으면 `~/.claude/.credentials.json` | `GET https://api.anthropic.com/api/oauth/usage` + `Authorization: Bearer`, `anthropic-beta: oauth-2025-04-20` | `five_hour.utilization`(사용 %), `five_hour.resets_at`(ISO8601) |
+| Claude | 키체인 `Claude Code-credentials` (`/usr/bin/security find-generic-password -w`) → `claudeAiOauth.accessToken`, `expiresAt`(ms), `refreshToken` 존재 여부, `refreshTokenExpiresAt`(ms). 없으면 `~/.claude/.credentials.json`. 단기 `accessToken`만 만료되고 리프레시 토큰이 유효할 때는 아래 "Claude 토큰 갱신 위임"대로 CLI에 맡긴 뒤 다시 읽음 | `GET https://api.anthropic.com/api/oauth/usage` + `Authorization: Bearer`, `anthropic-beta: oauth-2025-04-20` | `five_hour.utilization`(사용 %), `five_hour.resets_at`(ISO8601) |
 | Antigravity | agy 자체 로그인 | `agy usage --json` (공식 문서화 명령, agy v1.5.22+). 환경 `AGY_CLI_DISABLE_AUTO_UPDATE=true`, 임시 폴더에서 실행, 90초 제한 | `command.data.groups[]` 중 이름에 "Gemini"가 든 묶음의 `window == "5h"` 버킷 `remaining_fraction`, `reset_time` |
+
+## Claude 토큰 갱신 위임
+1. `HEAD https://api.anthropic.com/`(토큰 없음, 5초)로 연결 확인. 응답이 없으면 CLI를 실행하지 않고 `-`(네트워크 오류). 쿨다운도 걸지 않아 연결되면 곧바로 다시 시도한다.
+2. `claude --version`이 2.1.317 미만이면 실행하지 않고 `?`(업데이트 필요). 옛 판은 느린 갱신을 저장하기 전에 끝나 로그인이 풀릴 수 있다(anthropics/claude-code#105645).
+3. `claude auth status --json` 실행(임시 폴더, `BROWSER=/usr/bin/false`, 20초 제한, 출력 미보관, 같은 만료 토큰에 60초 쿨다운).
+4. 키체인을 다시 읽는다. 갱신에 실패해도 종료 코드가 0이라 만료 시각으로 판단한다. 여전히 만료면 `-`(토큰 갱신 안 됨), 같은 토큰으로 3번 실행해도 그대로면 `?`.
+
+한계: 2.1.355는 토큰 서버 응답이 늦으면 약 8.5초 뒤 새 토큰을 저장하지 않고 스스로 끝난다(가짜 서버: 6초 응답은 저장됨, 12초는 저장 안 됨). 앱에서 막을 수 없다.
 
 ## 확인한 사실
 - `security -w`로 Claude 키체인 항목을 읽을 때 개발 Mac에서 허용 창이 뜨지 않았다(Claude Code가 같은 도구로 항목을 만들기 때문으로 추정).

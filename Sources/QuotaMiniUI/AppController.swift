@@ -146,7 +146,9 @@ import SwiftUI
         pendingRefreshes += 1
         model.isRefreshing = true
         Task { [weak self, refresher] in
-            let snapshot = await refresher.refreshSnapshot(services: services)
+            let snapshot = await refresher.refreshSnapshot(services: services) { [weak self] reading in
+                await self?.showEarly(reading)
+            }
             self?.finishRefresh(snapshot: snapshot, updatesLastUpdated: updatesLastUpdated)
         }
     }
@@ -157,6 +159,21 @@ import SwiftUI
         guard pendingRefreshes == 0 else { return }
         model.isRefreshing = false
         scheduleNextRefresh(at: now())
+    }
+
+    /// 먼저 끝난 서비스의 결과를 나머지를 기다리지 않고 화면에 채운다.
+    /// 표시만 바꾼다. 조회 시각·429 횟수·직전 값 유지는 뒤이어 오는 전체 결과(`applyIfNewer`)에서 한 번만 처리한다.
+    func showEarly(_ reading: QuotaReading) {
+        let service = reading.service
+        guard model.enabledServices.contains(service) else { return }
+        if case .failed = reading.status {
+            // 보여 줄 값이 이미 있으면 유지할지 판단이 필요하므로 전체 결과에 맡긴다.
+            guard model.reading(for: service) == nil else { return }
+        } else {
+            clearStale(service)
+        }
+        model.readings = model.enabledServices.compactMap { $0 == service ? reading : model.reading(for: $0) }
+        onModelChange()
     }
 
     /// 같은 조회에 합류한 호출이나 뒤늦게 도착한 옛 결과는 화면을 다시 그리지 않는다.

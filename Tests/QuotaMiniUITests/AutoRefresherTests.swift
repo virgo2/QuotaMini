@@ -228,6 +228,52 @@ import Testing
         #expect(coordinator.autoRefresher.nextFireDate != nil)
     }
 
+    /// 느린 서비스가 끝나기 전에 먼저 끝난 서비스부터 보여 주고, 429 횟수는 전체 결과에서 한 번만 센다.
+    @Test func fastServicesAppearBeforeSlowOneFinishes() async {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let refresher = QuotaRefresher(progressiveFetch: { services, onReading in
+            let codex = QuotaReading(service: .codex, status: .ok(remainingPercent: 70, resetsAt: nil))
+            let agy = QuotaReading(service: .antigravity, status: .failed("HTTP 429"), isRateLimited: true)
+            await onReading(codex)
+            await onReading(agy)
+            for await _ in gate { break }
+            let claude = QuotaReading(service: .claude, status: .ok(remainingPercent: 60, resetsAt: nil))
+            await onReading(claude)
+            return [codex, claude, agy]
+        })
+        let coordinator = RefreshCoordinator(refresher: refresher, defaults: defaults, center: NotificationCenter())
+        defer { coordinator.stop() }
+
+        coordinator.refresh()
+        await waitUntil { coordinator.model.readings.count == 2 }
+        #expect(coordinator.model.readings.map(\.service) == [.codex, .antigravity])
+        #expect(coordinator.model.isRefreshing)
+        #expect(coordinator.model.lastUpdated == nil, "전체가 끝나야 마지막 갱신을 바꿈")
+        #expect(coordinator.consecutiveRateLimits[.antigravity] == nil)
+
+        release.yield()
+        await waitUntil { !coordinator.model.isRefreshing }
+        #expect(coordinator.model.readings.map(\.service) == [.codex, .claude, .antigravity])
+        #expect(coordinator.consecutiveRateLimits[.antigravity] == 1)
+    }
+
+    /// 먼저 온 결과가 직전 정상 값을 지우거나, 끈 서비스를 되살리지 않는다.
+    @Test func earlyReadingKeepsLastGoodValueAndIgnoresHiddenService() {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["codex"], forKey: ServicePreferences.defaultsKey)
+        let coordinator = RefreshCoordinator(defaults: defaults, center: NotificationCenter())
+        defer { coordinator.stop() }
+
+        coordinator.showEarly(QuotaReading(service: .codex, status: .ok(remainingPercent: 70, resetsAt: nil)))
+        coordinator.showEarly(QuotaReading(service: .codex, status: .failed("x")))
+        coordinator.showEarly(QuotaReading(service: .claude, status: .ok(remainingPercent: 60, resetsAt: nil)))
+        #expect(coordinator.model.readings.map(\.service) == [.codex])
+        #expect(coordinator.model.reading(for: .codex)?.status == .ok(remainingPercent: 70, resetsAt: nil))
+    }
+
     @Test func refreshAfterClockMovesBackwardUpdatesReadingsAndSchedule() async throws {
         let (defaults, suite) = makeDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }

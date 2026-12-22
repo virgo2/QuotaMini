@@ -23,10 +23,25 @@ import Testing
     }
 
     @Test func credentialFromKeychainJSON() {
-        let json = #"{"claudeAiOauth":{"accessToken":"tok","refreshToken":"r","expiresAt":1800000000000}}"#
+        let json = #"{"claudeAiOauth":{"accessToken":"tok","refreshToken":"r","expiresAt":1800000000000,"refreshTokenExpiresAt":1900000000000}}"#
         let c = ClaudeSource.parseCredential(Data(json.utf8))
         #expect(c?.accessToken == "tok")
         #expect(c?.expiresAt == Date(timeIntervalSince1970: 1_800_000_000))
+        #expect(c?.hasRefreshToken == true)
+        #expect(c?.refreshTokenExpiresAt == Date(timeIntervalSince1970: 1_900_000_000))
+    }
+
+    @Test func refreshTokenParsingEdgeCases() {
+        let emptyRefresh = #"{"claudeAiOauth":{"accessToken":"tok","refreshToken":"","refreshTokenExpiresAt":false}}"#
+        let c1 = ClaudeSource.parseCredential(Data(emptyRefresh.utf8))
+        #expect(c1?.hasRefreshToken == false)
+        #expect(c1?.refreshTokenExpiresAt == nil)
+
+        let legacyRefresh = #"{"claudeAiOauth":{"accessToken":"tok","refreshToken":"r"}}"#
+        let c2 = ClaudeSource.parseCredential(Data(legacyRefresh.utf8))
+        #expect(c2?.hasRefreshToken == true)
+        #expect(c2?.refreshTokenExpiresAt == nil)
+        #expect(c2?.canRefreshViaCLI(at: Date(timeIntervalSince1970: 1_800_000_000)) == true)
     }
 
     @Test func mcpOnlyKeychainIsNoCredential() {
