@@ -1,5 +1,8 @@
 /* Popover */
-"popover.show_services" = "Show";
+"popover.usage_display" = "5-Hour Limit";
+"popover.usage_display.remaining" = "Left";
+"popover.usage_display.used" = "Used";
+"popover.show_services" = "Agents to Show";
 "popover.keep_one_service" = "At least one service must stay enabled";
 "popover.auto_refresh_minutes" = "Auto Refresh (min)";
 "popover.interval_minutes" = "%dm";
@@ -16,6 +19,10 @@
 "popover.status.checking" = "Checking…";
 "popover.last_updated.none" = "Not updated yet";
 "popover.last_updated.at" = "Updated %@";
+
+/* Menu bar item */
+"statusbar.tooltip.remaining" = "5-hour limit left";
+"statusbar.tooltip.used" = "5-hour limit used";
 
 /* Launch at Login */
 "login_item.outside_bundle" = "Available only when running QuotaMini.app";

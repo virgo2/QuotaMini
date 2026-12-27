@@ -37,14 +37,17 @@ public enum PreviewRenderer {
     @MainActor public static func popoverPNG(
         readings: [QuotaReading],
         enabledServices: [Service] = Service.allCases,
+        display: UsageDisplay = .remaining,
+        versionText: String? = "v0.0.0",
         lastUpdated: Date?,
         dark: Bool = false
     ) -> Data? {
         let model = QuotaModel()
         model.enabledServices = ServicePreferences.sanitizedEnabledServices(enabledServices.map(\.rawValue))
         model.readings = readings
+        model.usageDisplay = display
         model.lastUpdated = lastUpdated
-        let view = PopoverView(model: model, onRefresh: {}, onQuit: {})
+        let view = PopoverView(model: model, onRefresh: {}, onQuit: {}, versionText: versionText)
             .background(Color(nsColor: .windowBackgroundColor))
             .environment(\.colorScheme, dark ? .dark : .light)
         let renderer = ImageRenderer(content: view)

@@ -18,9 +18,11 @@ A tiny macOS menu bar app that shows how much of your **5-hour usage window** is
   `?` means you need to sign in again, `-` means the lookup failed, and `…` means it is still loading.
 - Click it to see how long until each window resets. If a sign-in has expired, **Sign In Again**
   runs that CLI's own login command in Terminal.
-- The popover also has per-service **Show** toggles, per-service **Auto Refresh** intervals
+- Switch between **Left** and **Used** in the popover to show the remaining or used percentage in
+  both the popover and the menu bar. The default is **Left**.
+- The popover also has **Agents to Show** toggles, per-service **Auto Refresh** intervals
   (1, 2, or 5 minutes; default 2m for Codex and Antigravity, 5m for Claude), **Launch at Login**,
-  **Refresh Now**, and **Quit**.
+  **Refresh Now**, **Quit**, and the app version.
 - Hide the services you don't use. Hidden services are never queried.
 - Refreshes shortly after your Mac wakes from sleep. No Dock icon.
 - English and Korean, following your system language.
@@ -65,9 +67,11 @@ Claude Code may exit before saving the new token, and you may need to sign in ag
 | Antigravity | handled by `agy` itself | runs `agy usage --json` (Gemini 5-hour window) |
 
 - QuotaMini itself contacts only the two endpoints above, using an ephemeral session (no cookies
-  or cache). The one exception is a connection check to `https://api.anthropic.com/`, sent without
-  a token before asking Claude Code to refresh. Token refreshes are handled by `claude`, and
-  Antigravity's network traffic by `agy`.
+  or cache). The only exceptions are two connection checks, both sent without a token: one to
+  `https://api.anthropic.com/` before asking Claude Code to refresh, and one to
+  `https://oauth2.googleapis.com/` when `agy` asks you to sign in, because `agy` can also do that
+  when your Mac is merely offline. Token refreshes are handled by `claude`, and Antigravity's
+  network traffic by `agy`.
 - QuotaMini has no analytics or telemetry and runs no servers of its own.
 - Tokens and response bodies are never written to logs or shown in error messages (HTTP status
   codes only).

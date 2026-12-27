@@ -59,6 +59,7 @@ import SwiftUI
         model.enabledServices = ServicePreferences.sanitizedEnabledServices(
             defaults.object(forKey: ServicePreferences.defaultsKey)
         )
+        model.usageDisplay = UsageDisplay.sanitized(defaults.object(forKey: UsageDisplay.defaultsKey))
     }
 
     func start() {
@@ -289,6 +290,14 @@ import SwiftUI
         if pendingRefreshes == 0 { scheduleNextRefresh(at: now()) }
     }
 
+    /// 메뉴바와 팝오버의 %를 남은 양·사용량 중 무엇으로 보일지 바꾼다. 표시만 바꾸므로 다시 조회하지 않는다.
+    func setUsageDisplay(_ display: UsageDisplay) {
+        guard display != model.usageDisplay else { return }
+        model.usageDisplay = display
+        defaults.set(display.rawValue, forKey: UsageDisplay.defaultsKey)
+        onModelChange()
+    }
+
     /// 서비스 표시를 켜거나 끈다(최소 1개 유지). 끈 서비스는 즉시 숨기고, 새로 켠 서비스는 즉시 `…`로 표시한 뒤 조회한다.
     /// 단, 429 백오프 중인 서비스를 다시 켜면 조회하지 않고(요청 제한 연장 방지) 끄기 전 표시를 되살린다.
     func setService(_ service: Service, enabled: Bool) {
@@ -338,9 +347,22 @@ import SwiftUI
     private let popover = NSPopover()
     private var coordinator: RefreshCoordinator!
     private let launchAtLogin = LaunchAtLogin()
-    /// 팝오버가 열린 동안 다른 앱·바탕화면 클릭을 감지해 닫는다.
-    /// 메뉴바 앱은 팝오버를 열어도 활성 앱이 되지 못할 때가 있어 `.transient`만으로는 닫히지 않는다.
+    /// 팝오버가 열린 동안 바깥 클릭·Esc·앱 비활성화·Space 전환을 감지해 닫는다.
+    /// 메뉴바 앱은 팝오버를 열어도 활성 앱이 되지 못할 때가 있고, 반대로 팝오버 안을 눌러 활성 앱이 된 뒤
+    /// 메뉴바 항목을 다시 누르면 `.transient`가 비활성화 시점에 먼저 닫아 `togglePopover`가 다시 여는 문제가 있어
+    /// `.applicationDefined`로 두고 닫힘 조건을 직접 관리한다.
     private var outsideClickMonitor: Any?
+    private var escapeKeyMonitor: Any?
+    private var resignActiveObserver: NSObjectProtocol?
+    private var spaceChangeObserver: NSObjectProtocol?
+    /// 전역 감시가 우리 메뉴바 항목의 일반 좌클릭을 건너뛴 시각(초).
+    /// 버튼 동작 전에 마우스를 떼거나 커서를 옮겨도 같은 클릭으로 창이 닫혔다가 다시 열리지 않게 한다.
+    private var lastStatusItemMouseDownUptime: TimeInterval?
+
+    struct ScreenMetrics: Sendable, Equatable {
+        let frame: CGRect
+        let visibleFrame: CGRect
+    }
 
     public init(refresher: QuotaRefresher = QuotaRefresher(), defaults: UserDefaults = .standard) {
         super.init()
@@ -353,8 +375,10 @@ import SwiftUI
             button.imagePosition = .imageOnly
             button.target = self
             button.action = #selector(togglePopover(_:))
+            // 누르는 즉시 열리고 닫히게 해 누른 채 끌고 나가기·길게 누르기·활성 상태 닫힘 경합을 없앤다.
+            button.sendAction(on: [.leftMouseDown])
         }
-        popover.behavior = .transient
+        popover.behavior = .applicationDefined
         popover.delegate = self
         let hosting = NSHostingController(rootView: PopoverView(
             model: coordinator.model,
@@ -362,9 +386,11 @@ import SwiftUI
             onQuit: { NSApp.terminate(nil) },
             onSetInterval: { [weak self] in self?.coordinator.setInterval(for: $0, minutes: $1) },
             onLogin: { [weak self] in self?.login($0) },
+            onSetUsageDisplay: { [weak self] in self?.coordinator.setUsageDisplay($0) },
             onSetServiceEnabled: { [weak self] in self?.coordinator.setService($0, enabled: $1) },
             onSetLaunchAtLogin: { [weak self] in self?.setLaunchAtLogin($0) },
-            onOpenLoginItemSettings: { [weak self] in self?.openLoginItemSettings() }
+            onOpenLoginItemSettings: { [weak self] in self?.openLoginItemSettings() },
+            versionText: AppVersion.label(from: Bundle.main.infoDictionary)
         ))
         hosting.sizingOptions = .preferredContentSize
         popover.contentViewController = hosting
@@ -395,13 +421,17 @@ import SwiftUI
         guard let button = statusItem.button else { return }
         let items = StatusBarRenderer.items(
             from: coordinator.model.readings,
-            enabledServices: coordinator.model.enabledServices
+            enabledServices: coordinator.model.enabledServices,
+            display: coordinator.model.usageDisplay
         )
+        let toolTip = StatusBarRenderer.toolTip(for: coordinator.model.usageDisplay)
+        button.toolTip = toolTip
         button.image = StatusBarRenderer.image(for: items, height: NSStatusBar.system.thickness)
-        button.setAccessibilityLabel(StatusBarRenderer.accessibilityText(for: items))
+        button.setAccessibilityLabel("\(toolTip): \(StatusBarRenderer.accessibilityText(for: items))")
     }
 
     @objc private func togglePopover(_ sender: Any?) {
+        lastStatusItemMouseDownUptime = nil
         if popover.isShown {
             popover.performClose(sender)
         } else if let button = statusItem.button {
@@ -412,19 +442,161 @@ import SwiftUI
         }
     }
 
-    private func startOutsideClickMonitor() {
-        guard outsideClickMonitor == nil else { return }
-        // 전역 감시는 다른 앱으로 가는 마우스 클릭만 받는다(우리 메뉴바 항목·팝오버 클릭은 오지 않음). 손쉬운 사용 권한이 필요 없다.
-        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.closePopoverIfShown() }
+    private func startPopoverMonitors() {
+        if outsideClickMonitor == nil {
+            // 전역 감시는 다른 앱으로 가는 마우스 클릭만 받는다(팝오버 안 클릭은 오지 않음). 손쉬운 사용 권한이 필요 없다.
+            // 단, 우리 메뉴바 항목 클릭은 macOS에 따라 여기로도 온다. `togglePopover`가 처리할 일반 좌클릭일 때만
+            // 건너뛰고, 우클릭·가운데 클릭·⌘/⌃ 클릭·다른 화면의 항목 클릭은 여기서 닫는다.
+            outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
+                matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+            ) { [weak self] event in
+                let type = event.type
+                let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                // 전역 마우스 이벤트는 event.window == nil 이므로 locationInWindow가 클릭 시점의 화면 좌표다.
+                let location = event.locationInWindow
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if Self.isStatusItemToggleClick(
+                        type: type,
+                        modifiers: modifiers,
+                        location: location,
+                        hitRect: self.currentStatusItemHitRect
+                    ) {
+                        self.lastStatusItemMouseDownUptime = ProcessInfo.processInfo.systemUptime
+                        return
+                    }
+                    self.closePopoverIfShown()
+                }
+            }
+        }
+        if escapeKeyMonitor == nil {
+            escapeKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                let keyCode = event.keyCode
+                let blockingModifiers = event.modifierFlags.intersection([.command, .option, .control])
+                guard keyCode == 53, blockingModifiers.isEmpty else { return event }
+                let handled = MainActor.assumeIsolated { () -> Bool in
+                    guard let self, self.popover.isShown else { return false }
+                    self.closePopoverIfShown()
+                    return true
+                }
+                return handled ? nil : event
+            }
+        }
+        if resignActiveObserver == nil {
+            resignActiveObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.popover.isShown else { return }
+                    let recentClick = self.lastStatusItemMouseDownUptime.map {
+                        let elapsed = ProcessInfo.processInfo.systemUptime - $0
+                        return elapsed >= 0 && elapsed < 0.15
+                    } ?? false
+                    let shouldClose = Self.shouldCloseOnResignActive(
+                        leftMousePressed: (NSEvent.pressedMouseButtons & 1) != 0,
+                        recentStatusItemMouseDown: recentClick,
+                        modifiers: NSEvent.modifierFlags.intersection(.deviceIndependentFlagsMask),
+                        mouseLocation: NSEvent.mouseLocation,
+                        hitRect: self.currentStatusItemHitRect
+                    )
+                    if shouldClose { self.closePopoverIfShown() }
+                }
+            }
+        }
+        if spaceChangeObserver == nil {
+            spaceChangeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.closePopoverIfShown() }
+            }
         }
     }
 
-    private func stopOutsideClickMonitor() {
+    private func stopPopoverMonitors() {
         if let outsideClickMonitor { NSEvent.removeMonitor(outsideClickMonitor) }
         outsideClickMonitor = nil
+        if let escapeKeyMonitor { NSEvent.removeMonitor(escapeKeyMonitor) }
+        escapeKeyMonitor = nil
+        if let resignActiveObserver { NotificationCenter.default.removeObserver(resignActiveObserver) }
+        resignActiveObserver = nil
+        if let spaceChangeObserver { NSWorkspace.shared.notificationCenter.removeObserver(spaceChangeObserver) }
+        spaceChangeObserver = nil
+        lastStatusItemMouseDownUptime = nil
+    }
+
+    private var currentStatusItemHitRect: CGRect? {
+        guard let window = statusItem.button?.window else { return nil }
+        let screens = NSScreen.screens.map { ScreenMetrics(frame: $0.frame, visibleFrame: $0.visibleFrame) }
+        let preferred = window.screen.map { ScreenMetrics(frame: $0.frame, visibleFrame: $0.visibleFrame) }
+        return Self.statusItemHitRect(windowFrame: window.frame, screens: screens, preferredScreen: preferred)
+    }
+
+    /// 메뉴바 항목의 클릭 판정 영역(AppKit 전역 화면 좌표).
+    /// 아래쪽 화면에서 위로 숨은 창은 위쪽 화면의 바탕에 걸칠 수 있다.
+    /// 각 화면에서 메뉴바와 겹치는 부분만 인정하고, 해당 화면을 못 찾으면 `nil`을 돌려준다.
+    nonisolated static func statusItemHitRect(
+        windowFrame: CGRect,
+        screens: [ScreenMetrics],
+        preferredScreen: ScreenMetrics? = nil
+    ) -> CGRect? {
+        guard !windowFrame.isEmpty else { return nil }
+        func hitRect(on screen: ScreenMetrics) -> CGRect? {
+            let frame = screen.frame
+            let inset = frame.maxY - screen.visibleFrame.maxY
+            // 고정 메뉴바는 하단 경계선 1pt를 뺀다. 자동 숨김으로 높이를 모르면 창 높이만큼만 살핀다.
+            let height = inset > 1 && inset <= 64 ? inset - 1 : min(windowFrame.height, frame.height)
+            let bar = CGRect(x: frame.minX, y: frame.maxY - height, width: frame.width, height: height)
+            let visible = windowFrame.intersection(bar)
+            guard !visible.isNull, !visible.isEmpty else { return nil }
+
+            // 노치 화면에서 창 높이가 작게 보고된 경우에만 보정한다. 일부가 숨은 창을 다시 펼치지 않는다.
+            if windowFrame.minY >= bar.minY, windowFrame.maxY <= bar.maxY, windowFrame.height < height - 1 {
+                return CGRect(x: visible.minX, y: bar.minY, width: visible.width, height: height)
+            }
+            return visible
+        }
+
+        if let preferredScreen, let hit = hitRect(on: preferredScreen) { return hit }
+        for screen in screens where screen != preferredScreen {
+            if let hit = hitRect(on: screen) { return hit }
+        }
+        return nil
+    }
+
+    /// `togglePopover`가 실제로 처리할 일반 좌클릭인지 판별한다(우클릭·가운데 클릭·⌘/⌃ 클릭은 제외).
+    nonisolated static func isStatusItemToggleClick(
+        type: NSEvent.EventType,
+        modifiers: NSEvent.ModifierFlags,
+        location: CGPoint,
+        hitRect: CGRect?
+    ) -> Bool {
+        guard type == .leftMouseDown,
+              !modifiers.contains(.command),
+              !modifiers.contains(.control),
+              let hitRect
+        else { return false }
+        // AppKit 화면 좌표는 왼쪽 아래가 원점이다. 마우스 판정은 위쪽 변을 포함하고 아래쪽 변을 뺀다.
+        return NSMouseInRect(location, hitRect, false)
+    }
+
+    /// 앱이 비활성화될 때 팝오버를 닫을지 결정한다.
+    /// 우리 메뉴바 항목을 일반 좌클릭한 직후의 비활성화라면 `togglePopover`가 닫도록 여기서 건너뛴다.
+    nonisolated static func shouldCloseOnResignActive(
+        leftMousePressed: Bool,
+        recentStatusItemMouseDown: Bool,
+        modifiers: NSEvent.ModifierFlags,
+        mouseLocation: CGPoint,
+        hitRect: CGRect?
+    ) -> Bool {
+        // 전역 감시에서 누른 위치를 이미 확인했다면 이후의 커서 이동과 무관하게 버튼 동작에 맡긴다.
+        // 단, 그 사이에 ⌘Tab 등으로 전환하면 즉시 닫는다.
+        if recentStatusItemMouseDown {
+            return modifiers.contains(.command) || modifiers.contains(.control)
+        }
+        // 비활성화 알림이 전역 감시보다 먼저 온 경우에만 누르고 있는 현재 위치를 확인한다.
+        return !leftMousePressed || !isStatusItemToggleClick(
+            type: .leftMouseDown, modifiers: modifiers, location: mouseLocation, hitRect: hitRect
+        )
     }
 
     private func closePopoverIfShown() {
@@ -434,10 +606,10 @@ import SwiftUI
 
 extension AppController: NSPopoverDelegate {
     public func popoverDidShow(_ notification: Notification) {
-        startOutsideClickMonitor()
+        startPopoverMonitors()
     }
 
     public func popoverDidClose(_ notification: Notification) {
-        stopOutsideClickMonitor()
+        stopPopoverMonitors()
     }
 }

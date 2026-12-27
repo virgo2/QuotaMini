@@ -21,10 +21,13 @@ public enum QuotaStatus: Equatable, Sendable {
     /// 네트워크·형식 오류 등 → 메뉴바에 `-`
     case failed(String)
 
-    /// 메뉴바에 쓰는 짧은 표기.
-    public var shortLabel: String {
+    /// 메뉴바에 쓰는 짧은 표기(남은 양).
+    public var shortLabel: String { label(as: .remaining) }
+
+    /// 남은 양 또는 사용량으로 쓴 짧은 표기. 사용량은 `100 - 남은 양`이라 두 표시의 합이 늘 100이다.
+    public func label(as display: UsageDisplay) -> String {
         switch self {
-        case let .ok(p, _): "\(p)%"
+        case let .ok(p, _): "\(display == .used ? 100 - p : p)%"
         case .needsLogin: "?"
         case .failed: "-"
         }
@@ -75,6 +78,17 @@ let ephemeralURLSession: URLSession = {
     config.urlCache = nil
     return URLSession(configuration: config)
 }()
+
+/// 서버가 응답하는지 토큰 없이 HEAD로 확인한다. 4xx도 서버까지 닿은 것이라 연결로 보고(평소 404),
+/// 5xx는 서버나 중간 프록시의 장애라 연결되지 않은 것으로 본다.
+func isServerReachable(_ url: URL, session: URLSession = ephemeralURLSession) async -> Bool {
+    var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
+    req.httpMethod = "HEAD"
+    req.setValue("QuotaMini/0.1", forHTTPHeaderField: "User-Agent")
+    guard let (_, response) = try? await session.data(for: req) else { return false }
+    guard let http = response as? HTTPURLResponse else { return false }
+    return (100..<500).contains(http.statusCode)
+}
 
 enum ISO8601 {
     static func parse(_ s: String) -> Date? {

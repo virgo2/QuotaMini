@@ -8,6 +8,8 @@ import SwiftUI
     public var readings: [QuotaReading] = []
     /// 표시·조회할 활성 서비스 목록(항상 `Service.allCases` 순서, 최소 1개).
     public var enabledServices: [Service] = ServicePreferences.defaultServices
+    /// 메뉴바·팝오버의 %를 남은 양과 사용량 중 무엇으로 보일지.
+    public var usageDisplay = UsageDisplay.remaining
     public var lastUpdated: Date?
     public var isRefreshing = false
     /// 서비스별 자동 갱신 간격(분). 기본: Codex 2 · Claude 5 · Antigravity 2.
@@ -27,16 +29,19 @@ import SwiftUI
     }
 }
 
-/// 클릭하면 뜨는 작은 창: 활성 서비스별 남은 양·초기화까지 남은 시간, 재승인, 표시 선택, 서비스별 자동 갱신 간격, 로그인 자동 실행, 새로고침·종료.
+/// 클릭하면 뜨는 작은 창: 활성 서비스별 남은 양·초기화까지 남은 시간, 재승인, 남은 양·사용량 전환, 표시 선택, 서비스별 자동 갱신 간격, 로그인 자동 실행, 새로고침·종료, 앱 버전.
 struct PopoverView: View {
     let model: QuotaModel
     let onRefresh: () -> Void
     let onQuit: () -> Void
     var onSetInterval: (Service, Int) -> Void = { _, _ in }
     var onLogin: (Service) -> Void = { _ in }
+    var onSetUsageDisplay: (UsageDisplay) -> Void = { _ in }
     var onSetServiceEnabled: (Service, Bool) -> Void = { _, _ in }
     var onSetLaunchAtLogin: (Bool) -> Void = { _ in }
     var onOpenLoginItemSettings: () -> Void = {}
+    /// 맨 아래에 작게 보여 줄 앱 버전(`v1.2.3`). `.app` 밖에서 실행해 버전을 모르면 nil이고 표시하지 않는다.
+    var versionText: String?
 
     var body: some View {
         // 초기화까지 남은 시간 및 직전 값 경과 문구가 열려 있는 동안에도 맞도록 30초마다 다시 그린다.
@@ -47,9 +52,14 @@ struct PopoverView: View {
                 }
                 Divider()
                 VStack(alignment: .leading, spacing: 6) {
+                    Text(UIL10n.string("popover.usage_display"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    usageDisplayControl
                     Text(UIL10n.string("popover.show_services"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .padding(.top, 2)
                     HStack(spacing: 6) {
                         ForEach(Service.allCases, id: \.self) { service in
                             serviceChip(service)
@@ -85,7 +95,7 @@ struct PopoverView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("lastUpdated")
-                HStack {
+                HStack(alignment: .bottom, spacing: 8) {
                     Button(
                         model.isRefreshing ? UIL10n.string("popover.refreshing") : UIL10n.string("popover.refresh_now"),
                         action: onRefresh
@@ -93,6 +103,12 @@ struct PopoverView: View {
                     .disabled(model.isRefreshing)
                     .accessibilityIdentifier("refresh")
                     Spacer()
+                    if let versionText {
+                        Text(versionText)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("version")
+                    }
                     Button(UIL10n.string("popover.quit"), action: onQuit)
                         .accessibilityIdentifier("quit")
                 }
@@ -111,7 +127,7 @@ struct PopoverView: View {
                 HStack {
                     Text(service.displayName)
                     Spacer()
-                    Text(status?.shortLabel ?? StatusBarRenderer.pendingLabel)
+                    Text(status?.label(as: model.usageDisplay) ?? StatusBarRenderer.pendingLabel)
                         .monospacedDigit()
                         .fontWeight(.semibold)
                 }
@@ -167,52 +183,81 @@ struct PopoverView: View {
         .accessibilityAddTraits(isOn ? [.isSelected] : [])
     }
 
+    /// 남은 양 ↔ 사용량 전환. 메뉴바 숫자도 함께 바뀐다.
+    private var usageDisplayControl: some View {
+        segments {
+            ForEach(UsageDisplay.allCases, id: \.self) { display in
+                let title = switch display {
+                case .remaining: UIL10n.string("popover.usage_display.remaining")
+                case .used: UIL10n.string("popover.usage_display.used")
+                }
+                segment(title, font: .caption, isSelected: model.usageDisplay == display) {
+                    onSetUsageDisplay(display)
+                }
+                .accessibilityIdentifier("usageDisplay-\(display.rawValue)")
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("usageDisplay")
+    }
+
     private func intervalControl(_ service: Service) -> some View {
         let isOn = model.enabledServices.contains(service)
         let selected = model.intervalMinutes(for: service)
-        let activeTint = Color(nsColor: .controlAccentColor)
-        return HStack(spacing: 1) {
+        return segments {
             ForEach(RefreshPolicy.intervalChoices, id: \.self) { minutes in
-                let isSelected = selected == minutes
-                Button {
+                segment("\(minutes)", font: .caption2.monospacedDigit(), isSelected: selected == minutes) {
                     onSetInterval(service, minutes)
-                } label: {
-                    Text("\(minutes)")
-                        .font(.caption2.monospacedDigit())
-                        .fontWeight(isSelected ? .semibold : .regular)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
-                        .foregroundStyle(isSelected ? Color.primary : Color.secondary)
-                        .background(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(isSelected ? activeTint.opacity(0.22) : Color.clear)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .strokeBorder(isSelected ? activeTint.opacity(0.45) : Color.clear, lineWidth: 0.75)
-                        )
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
                 .accessibilityIdentifier("interval-\(service.rawValue)-\(minutes)")
                 .accessibilityLabel("\(service.displayName) \(UIL10n.format("popover.interval_minutes", minutes))")
-                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
             }
         }
-        .padding(1.5)
-        .frame(maxWidth: .infinity)
-        .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(Color.secondary.opacity(0.08))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(Color.secondary.opacity(0.18), lineWidth: 1)
-        )
         .disabled(!isOn)
         .opacity(isOn ? 1 : 0.4)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("interval-\(service.rawValue)")
+    }
+
+    /// 여러 칸 중 하나를 고르는 버튼 묶음의 틀.
+    private func segments(@ViewBuilder _ content: () -> some View) -> some View {
+        HStack(spacing: 1, content: content)
+            .padding(1.5)
+            .frame(maxWidth: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.secondary.opacity(0.08))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Color.secondary.opacity(0.18), lineWidth: 1)
+            )
+    }
+
+    /// 버튼 묶음의 한 칸. 글자뿐 아니라 칸 전체가 눌린다.
+    private func segment(
+        _ title: String, font: Font, isSelected: Bool, action: @escaping () -> Void
+    ) -> some View {
+        let activeTint = Color(nsColor: .controlAccentColor)
+        return Button(action: action) {
+            Text(title)
+                .font(font)
+                .fontWeight(isSelected ? .semibold : .regular)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+                .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                .background(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(isSelected ? activeTint.opacity(0.22) : Color.clear)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .strokeBorder(isSelected ? activeTint.opacity(0.45) : Color.clear, lineWidth: 0.75)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
 
     @ViewBuilder private func icon(_ service: Service) -> some View {

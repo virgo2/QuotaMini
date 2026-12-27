@@ -4,6 +4,8 @@ import Foundation
 /// "Gemini Models" 묶음의 5시간 창 남은 비율을 쓴다.
 public enum AntigravitySource {
     static let preferredGroup = "Gemini"
+    /// 재승인 판정을 믿기 전 연결 확인용 주소(토큰 없이 HEAD만 보낸다). agy가 토큰을 갱신할 때 쓰는 서버다.
+    static let reachabilityURL = URL(string: "https://oauth2.googleapis.com/")!
 
     /// 실패 상태 문구. 응답 내용을 오류 문구에 넣지 않도록, 상태 값은 `RESOURCE_EXHAUSTED` 같은
     /// 짧은 상태 코드(영문 대문자·숫자·밑줄, 40자 이하)일 때만 보여 준다(HTTP 코드와 같은 취급).
@@ -82,15 +84,40 @@ public enum AntigravitySource {
         return parsed ?? .failed(CoreL10n.format("agy.no_output", Int(exitCode)))
     }
 
+    /// agy는 토큰이 만료된 채 인터넷이 끊겨 있어도(부팅·잠자기 해제 직후) 로그아웃과 똑같이 로그인을 요구한다.
+    /// 그래서 로그인 요구는 연결을 확인하고 한 번 더 조회해도 같을 때만 믿는다.
+    /// 연결 확인만으로는 부족하다: 첫 조회가 실패한 직후에 연결되면 로그인이 멀쩡한데도 `?`가 뜬다.
+    static func confirmingLogin(
+        runUsage: () async -> QuotaStatus,
+        isReachable: () async -> Bool
+    ) async -> QuotaStatus {
+        let first = await runUsage()
+        guard case .needsLogin = first else { return first }
+        guard await isReachable() else { return .failed(CoreL10n.string("error.network")) }
+        return await runUsage()
+    }
+
     public static func fetch() async -> QuotaReading {
-        func reading(_ s: QuotaStatus) -> QuotaReading { QuotaReading(service: .antigravity, status: s) }
-        guard let agy = Shell.locate("agy") else { return reading(.failed(CoreL10n.string("agy.not_installed"))) }
+        let status: QuotaStatus
+        if let agy = Shell.locate("agy") {
+            status = await confirmingLogin(
+                runUsage: { await runUsage(executable: agy) },
+                isReachable: { await isServerReachable(reachabilityURL) }
+            )
+        } else {
+            status = .failed(CoreL10n.string("agy.not_installed"))
+        }
+        return QuotaReading(service: .antigravity, status: status)
+    }
+
+    /// `agy usage --json`을 한 번 실행해 판정한다.
+    static func runUsage(executable agy: String) async -> QuotaStatus {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("QuotaMini-agy-\(UUID().uuidString)", isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
         } catch {
-            return reading(.failed(CoreL10n.string("agy.temp_dir_failed")))
+            return .failed(CoreL10n.string("agy.temp_dir_failed"))
         }
         defer { try? FileManager.default.removeItem(at: tmp) }
         do {
@@ -99,11 +126,11 @@ public enum AntigravitySource {
                 // 자동 업데이트를 막고, 로그아웃 상태에서 브라우저가 멋대로 열리지 않게 한다.
                 environment: ["AGY_CLI_DISABLE_AUTO_UPDATE": "true", "BROWSER": "/usr/bin/false"],
                 currentDirectory: tmp, timeout: 90, maxStderr: 4096)
-            return reading(interpret(exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr))
+            return interpret(exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr)
         } catch Shell.Failure.timedOut {
-            return reading(.failed(CoreL10n.string("agy.timeout")))
+            return .failed(CoreL10n.string("agy.timeout"))
         } catch {
-            return reading(.failed(CoreL10n.string("agy.launch_failed")))
+            return .failed(CoreL10n.string("agy.launch_failed"))
         }
     }
 }

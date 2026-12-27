@@ -40,13 +40,14 @@ public enum StatusBarRenderer {
     /// 조회 결과를 활성 서비스 순서(`Service.allCases`)의 표시 항목으로 바꾼다. 아직 결과가 없는 활성 서비스는 "…".
     public static func items(
         from readings: [QuotaReading],
-        enabledServices: [Service] = Service.allCases
+        enabledServices: [Service] = Service.allCases,
+        display: UsageDisplay = .remaining
     ) -> [Item] {
         let enabledSet = Set(enabledServices)
         let ordered = Service.allCases.filter { enabledSet.contains($0) }
         let targets = ordered.isEmpty ? ServicePreferences.defaultServices : ordered
         return targets.map { service in
-            let label = readings.first { $0.service == service }?.status.shortLabel ?? pendingLabel
+            let label = readings.first { $0.service == service }?.status.label(as: display) ?? pendingLabel
             return Item(service: service, label: label)
         }
     }
@@ -108,6 +109,14 @@ public enum StatusBarRenderer {
         image.isTemplate = true
         image.accessibilityDescription = accessibilityText(for: items)
         return image
+    }
+
+    /// 메뉴바에는 숫자만 있으므로, 남은 양인지 사용량인지는 마우스를 올렸을 때의 설명과 VoiceOver로 알려 준다.
+    static func toolTip(for display: UsageDisplay, bundle: Bundle = UIL10n.defaultBundle) -> String {
+        switch display {
+        case .remaining: UIL10n.string("statusbar.tooltip.remaining", bundle: bundle)
+        case .used: UIL10n.string("statusbar.tooltip.used", bundle: bundle)
+        }
     }
 
     public static func accessibilityText(for items: [Item]) -> String {

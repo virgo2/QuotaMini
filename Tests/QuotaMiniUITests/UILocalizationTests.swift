@@ -46,6 +46,8 @@ import Testing
         #expect(UIL10n.string("popover.auto_refresh_minutes", bundle: en) == "Auto Refresh (min)")
         #expect(UIL10n.string("popover.auto_refresh_minutes", bundle: ko) == "자동 갱신 (분)")
         #expect(UIL10n.format("popover.interval_minutes", bundle: en, 2) == "2m")
+        #expect(StatusBarRenderer.toolTip(for: .remaining, bundle: en) == "5-hour limit left")
+        #expect(StatusBarRenderer.toolTip(for: .used, bundle: ko) == "5시간 한도 사용량")
         #expect(UIL10n.format("popover.interval_minutes", bundle: ko, 2) == "2분")
         #expect(UIL10n.format("popover.status.stale_recent", bundle: en, "Rate limited (429)") == "Rate limited (429) · last reading")
         #expect(UIL10n.format("popover.status.stale_recent", bundle: ko, "요청 제한(429)") == "요청 제한(429) · 직전 값")

@@ -283,6 +283,87 @@ import Testing
     }
 }
 
+/// agy가 "로그인하세요"라고 할 때 그대로 믿지 않고 연결을 확인한 뒤 한 번 더 조회하는지.
+@Suite struct AntigravityLoginConfirmationTests {
+    static let needsLogin = QuotaStatus.needsLogin(CoreL10n.string("agy.login_required"))
+    static let ok = QuotaStatus.ok(remainingPercent: 48, resetsAt: nil)
+
+    /// 준비한 답을 차례로 돌려주고 호출 횟수를 센다.
+    actor Script {
+        private var answers: [QuotaStatus]
+        private(set) var usageCalls = 0
+        private(set) var reachabilityCalls = 0
+        init(_ answers: [QuotaStatus]) { self.answers = answers }
+        func usage() -> QuotaStatus {
+            usageCalls += 1
+            return answers.removeFirst()
+        }
+        func reachable(_ value: Bool) -> Bool {
+            reachabilityCalls += 1
+            return value
+        }
+    }
+
+    private func run(_ script: Script, reachable: Bool) async -> QuotaStatus {
+        await AntigravitySource.confirmingLogin(
+            runUsage: { await script.usage() }, isReachable: { await script.reachable(reachable) })
+    }
+
+    /// 2026-12-23 재부팅 직후: 인터넷이 없어 토큰을 갱신하지 못한 것을 로그아웃으로 보면 안 된다.
+    @Test func offlineLoginDemandIsNetworkError() async {
+        let script = Script([Self.needsLogin])
+        #expect(await run(script, reachable: false) == .failed(CoreL10n.string("error.network")))
+        #expect(await script.usageCalls == 1)
+    }
+
+    /// 첫 조회가 실패한 직후에 연결되면 두 번째 조회 결과를 쓴다.
+    @Test func connectionArrivingAfterFirstRunUsesSecondResult() async {
+        let script = Script([Self.needsLogin, Self.ok])
+        #expect(await run(script, reachable: true) == Self.ok)
+        #expect(await script.usageCalls == 2)
+    }
+
+    @Test func repeatedLoginDemandWhileOnlineIsNeedsLogin() async {
+        let script = Script([Self.needsLogin, Self.needsLogin])
+        #expect(await run(script, reachable: true) == Self.needsLogin)
+        #expect(await script.usageCalls == 2)
+    }
+
+    @Test func otherResultsAreNotRetried() async {
+        for status in [Self.ok, .failed("x")] {
+            let script = Script([status])
+            #expect(await run(script, reachable: true) == status)
+            #expect(await script.usageCalls == 1)
+            #expect(await script.reachabilityCalls == 0)
+        }
+    }
+}
+
+@Suite struct UsageDisplayTests {
+    @Test func usedIsComplementOfRemaining() {
+        for (remaining, used) in [(100, "0%"), (64, "36%"), (0, "100%")] {
+            let status = QuotaStatus.ok(remainingPercent: remaining, resetsAt: nil)
+            #expect(status.label(as: .used) == used)
+            #expect(status.label(as: .remaining) == "\(remaining)%")
+        }
+    }
+
+    @Test func nonPercentLabelsAreSameInBothModes() {
+        for display in UsageDisplay.allCases {
+            #expect(QuotaStatus.needsLogin("x").label(as: display) == "?")
+            #expect(QuotaStatus.failed("x").label(as: display) == "-")
+        }
+    }
+
+    @Test func storedValueIsSanitized() {
+        #expect(UsageDisplay.sanitized(nil) == .remaining)
+        #expect(UsageDisplay.sanitized("garbage") == .remaining)
+        #expect(UsageDisplay.sanitized(1) == .remaining)
+        #expect(UsageDisplay.sanitized("used") == .used)
+        #expect(UsageDisplay.sanitized("remaining") == .remaining)
+    }
+}
+
 @Suite struct LabelTests {
     @Test func shortLabels() {
         #expect(QuotaStatus.ok(remainingPercent: 48, resetsAt: nil).shortLabel == "48%")

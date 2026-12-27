@@ -206,17 +206,8 @@ public enum ClaudeSource {
         return parts.compactMap(\.self)
     }
 
-    /// 서버가 응답하는지 토큰 없이 확인한다. HTTP 응답이 오면 상태 코드와 무관하게 연결된 것으로 본다.
-    static func isServerReachable() async -> Bool {
-        var req = URLRequest(url: reachabilityURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
-        req.httpMethod = "HEAD"
-        req.setValue("QuotaMini/0.1", forHTTPHeaderField: "User-Agent")
-        guard let (_, response) = try? await ephemeralURLSession.data(for: req) else { return false }
-        return response is HTTPURLResponse
-    }
-
     static func runCLIRefresh() async -> CLIRefreshResult {
-        await runCLIRefresh(executable: Shell.locate("claude"), isReachable: isServerReachable)
+        await runCLIRefresh(executable: Shell.locate("claude"), isReachable: { await isServerReachable(reachabilityURL) })
     }
 
     static func runCLIRefresh(
