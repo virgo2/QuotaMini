@@ -30,7 +30,7 @@ A tiny macOS menu bar app that shows how much of your **5-hour usage window** is
 - Built with Swift, AppKit, and SwiftUI only — no third-party dependencies.
 
 ## Requirements
-- macOS 14 Sonoma or later, **Apple Silicon** (arm64) only.
+- macOS 14 Sonoma or later (Universal: Apple Silicon and Intel).
 - At least one of these CLIs, installed and signed in:
   [Codex CLI](https://github.com/openai/codex) (`codex`),
   [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`claude`),
@@ -41,7 +41,7 @@ With [Homebrew](https://brew.sh):
 ```sh
 brew install --cask virgo2/tap/quotamini
 ```
-Or download `QuotaMini-<version>-arm64.zip` from
+Or download `QuotaMini-<version>-universal.zip` from
 [Releases](https://github.com/virgo2/QuotaMini/releases), unzip it, and move `QuotaMini.app`
 to `/Applications`. The app is signed with a Developer ID and notarized by Apple.
 

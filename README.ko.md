@@ -25,7 +25,7 @@ macOS 메뉴바 한 칸에 **Codex**, **Claude Code**, **Antigravity**의 **5시
 - 외부 라이브러리 0개(Swift, AppKit, SwiftUI).
 
 ## 요구 사항
-- macOS 14 Sonoma 이상, **Apple Silicon(arm64) 전용**.
+- macOS 14 Sonoma 이상(유니버설: Apple Silicon · Intel).
 - 아래 CLI 중 하나 이상이 설치·로그인돼 있어야 합니다:
   [Codex CLI](https://github.com/openai/codex)(`codex`),
   [Claude Code](https://docs.anthropic.com/en/docs/claude-code)(`claude`),
@@ -36,7 +36,7 @@ macOS 메뉴바 한 칸에 **Codex**, **Claude Code**, **Antigravity**의 **5시
 ```sh
 brew install --cask virgo2/tap/quotamini
 ```
-또는 [Releases](https://github.com/virgo2/QuotaMini/releases)에서 `QuotaMini-<판>-arm64.zip`을 받아
+또는 [Releases](https://github.com/virgo2/QuotaMini/releases)에서 `QuotaMini-<판>-universal.zip`을 받아
 풀고 `QuotaMini.app`을 `/Applications`로 옮깁니다. Developer ID 서명과 Apple 공증을 거친 앱입니다.
 
 처음 켤 때 macOS가 `Claude Code-credentials` 키체인 항목 사용을 물을 수 있습니다(창에는 QuotaMini가

@@ -1,10 +1,10 @@
 #!/bin/zsh
-# QuotaMini.app을 굽는다: Release 빌드(arm64) → dist/QuotaMini.app → Developer ID 서명(Hardened Runtime) → 서명 검사.
+# QuotaMini.app을 굽는다: Release 유니버설 빌드(arm64 + x86_64) → dist/QuotaMini.app → Developer ID 서명(Hardened Runtime) → 서명 검사.
 # 저장소 루트 어디서 불러도 된다.
 #
 #   scripts/build-app.sh              굽기만 한다(이 Mac에서 만든 앱은 격리 표시가 없어 그대로 열림)
 #   scripts/build-app.sh --notarize   굽기 → Apple 공증 → 공증표 붙이기(staple) → Gatekeeper 확인
-#                                     → 배포용 dist/QuotaMini-<판>-arm64.zip 과 .sha256 생성
+#                                     → 배포용 dist/QuotaMini-<판>-universal.zip 과 .sha256 생성
 #
 # 서명 인증서: QUOTAMINI_SIGN_IDENTITY(이름 또는 SHA-1). 없으면 키체인의 "Developer ID Application" 인증서가
 #             정확히 1개일 때 그것을 쓴다.
@@ -14,7 +14,7 @@ set -euo pipefail
 cd "${0:A:h}/.."
 
 VERSION="1.2.3"
-BUILD="9"
+BUILD="10"
 BUNDLE_ID="com.eungillee.QuotaMini"
 APP="dist/QuotaMini.app"
 NOTARIZE=0
@@ -37,11 +37,12 @@ else
     IDENTITY="${ids[1]}"
 fi
 
-swift build -c release --product QuotaMiniApp
-BIN_DIR="$(swift build -c release --show-bin-path)"
+swift build -c release --arch arm64 --arch x86_64 --product QuotaMiniApp
+BIN_DIR="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)"
 BIN="$BIN_DIR/QuotaMiniApp"
-if [[ "$(lipo -archs "$BIN")" != "arm64" ]]; then
-    echo "오류: arm64 전용 빌드가 아닙니다: $(lipo -archs "$BIN")" >&2
+ARCHS="$(lipo -archs "$BIN")"
+if [[ "$(tr ' ' '\n' <<< "$ARCHS" | sort | tr '\n' ' ')" != "arm64 x86_64 " ]]; then
+    echo "오류: 유니버설(arm64 + x86_64) 빌드가 아닙니다: $ARCHS" >&2
     exit 1
 fi
 
@@ -111,7 +112,7 @@ if (( NOTARIZE )); then
     xcrun stapler validate "$APP"
     spctl -a -vv -t exec "$APP" 2>&1 | tee /dev/stderr | grep -q "source=Notarized Developer ID"
 
-    DIST_ZIP="dist/QuotaMini-${VERSION}-arm64.zip"
+    DIST_ZIP="dist/QuotaMini-${VERSION}-universal.zip"
     rm -f -- "$DIST_ZIP" "$DIST_ZIP.sha256"
     ditto -c -k --keepParent "$APP" "$DIST_ZIP"
     (cd dist && shasum -a 256 "${DIST_ZIP:t}" > "${DIST_ZIP:t}.sha256")
