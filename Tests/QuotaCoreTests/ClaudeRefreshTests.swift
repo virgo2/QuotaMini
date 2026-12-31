@@ -264,7 +264,12 @@ import Testing
 
     /// 가짜 CLI를 임시 폴더에 만들어 `runCLIRefresh`를 실제로 실행한다. 호출 인자·환경·작업 폴더를 calls에 남긴다.
     private static func runFakeCLI(
-        version: String, versionExit: Int = 0, reachable: Bool = true
+        version: String,
+        versionExit: Int = 0,
+        pluginExit: Int = 0,
+        pluginSleepSeconds: Int = 0,
+        commandTimeout: TimeInterval = 20,
+        reachable: Bool = true
     ) async throws -> (result: ClaudeSource.CLIRefreshResult, calls: [String], leftovers: [String]) {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("QuotaMiniTest-\(UUID().uuidString)", isDirectory: true)
@@ -273,35 +278,59 @@ import Testing
         defer { try? fm.removeItem(at: root) }
         let cli = root.appendingPathComponent("claude")
         let log = root.appendingPathComponent("calls")
+        let sleepLine = pluginSleepSeconds > 0 ? "exec /bin/sleep \(pluginSleepSeconds)" : "echo '[]'; exit \(pluginExit)"
         let script = """
         #!/bin/sh
         echo "$*|$BROWSER|$(basename "$PWD")" >> '\(log.path)'
         if [ "$1" = "--version" ]; then echo '\(version)'; exit \(versionExit); fi
+        if [ "$1" = "plugin" ]; then \(sleepLine); fi
         echo '{"email":"fake@example.invalid"}'
         """
         try Data(script.utf8).write(to: cli)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
         let result = await ClaudeSource.runCLIRefresh(
-            executable: cli.path, temporaryRoot: work, isReachable: { reachable }
+            executable: cli.path, temporaryRoot: work, commandTimeout: commandTimeout, isReachable: { reachable }
         )
         let calls = (try? String(contentsOf: log, encoding: .utf8))?.split(separator: "\n").map(String.init) ?? []
         return (result, calls, try fm.contentsOfDirectory(atPath: work.path))
     }
 
-    @Test func runCLIRefreshRunsStatusInTemporaryFolderAndCleansUp() async throws {
-        let run = try await Self.runFakeCLI(version: "2.1.317 (Claude Code)")
+    @Test func runCLIRefreshRunsPluginListInTemporaryFolderAndCleansUp() async throws {
+        let run = try await Self.runFakeCLI(version: "2.1.358 (Claude Code)")
         #expect(run.result == .completed)
         try #require(run.calls.count == 2)
         #expect(run.calls[0].hasPrefix("--version|/usr/bin/false|QuotaMini-claude-"))
-        #expect(run.calls[1].hasPrefix("auth status --json|/usr/bin/false|QuotaMini-claude-"))
+        #expect(run.calls[1].hasPrefix("plugin list|/usr/bin/false|QuotaMini-claude-"))
+        #expect(run.leftovers.isEmpty)
+    }
+
+    /// 구버전·향후 CLI에서 `plugin list`가 실패하면 `auth status --json`으로 한 번 폴백한다.
+    @Test func runCLIRefreshFallsBackToAuthStatusWhenPluginListFails() async throws {
+        let run = try await Self.runFakeCLI(version: "2.1.317 (Claude Code)", pluginExit: 1)
+        #expect(run.result == .completed)
+        try #require(run.calls.count == 3)
+        #expect(run.calls[0].hasPrefix("--version|/usr/bin/false|QuotaMini-claude-"))
+        #expect(run.calls[1].hasPrefix("plugin list|/usr/bin/false|QuotaMini-claude-"))
+        #expect(run.calls[2].hasPrefix("auth status --json|/usr/bin/false|QuotaMini-claude-"))
         #expect(run.leftovers.isEmpty)
     }
 
     @Test func runCLIRefreshSkipsStatusWhenUnsafe() async throws {
         let outdated = try await Self.runFakeCLI(version: "2.1.316 (Claude Code)")
         #expect(outdated.result == .outdated)
-        #expect(outdated.calls.count == 1, "버전만 확인하고 auth status는 실행하지 않음")
+        #expect(outdated.calls.count == 1, "버전만 확인하고 갱신 명령은 실행하지 않음")
         #expect(outdated.leftovers.isEmpty)
+
+        let minimum = try await Self.runFakeCLI(version: "2.1.317 (Claude Code)")
+        #expect(minimum.result == .completed)
+        #expect(minimum.calls.count == 2)
+        #expect(minimum.calls[1].hasPrefix("plugin list|/usr/bin/false|QuotaMini-claude-"))
+        #expect(minimum.leftovers.isEmpty)
+
+        let unknown = try await Self.runFakeCLI(version: "unrecognized")
+        #expect(unknown.result == .failed)
+        #expect(unknown.calls.count == 1, "버전을 판독할 수 없으면 갱신 명령을 실행하지 않음")
+        #expect(unknown.leftovers.isEmpty)
 
         let broken = try await Self.runFakeCLI(version: "", versionExit: 1)
         #expect(broken.result == .failed)
@@ -313,6 +342,32 @@ import Testing
 
         let missing = await ClaudeSource.runCLIRefresh(executable: nil, isReachable: { true })
         #expect(missing == .notInstalled)
+
+        // `plugin list`가 시간 초과되면 `auth status --json`으로 폴백하지 않고 임시 폴더를 정리한다.
+        let timedOut = try await Self.runFakeCLI(
+            version: "2.1.358 (Claude Code)", pluginSleepSeconds: 5, commandTimeout: 0.3
+        )
+        #expect(timedOut.result == .timedOut)
+        #expect(timedOut.calls.count == 2, "시간 초과 시 폴백 명령을 추가 실행하지 않음")
+        #expect(timedOut.calls[1].hasPrefix("plugin list|"))
+        #expect(timedOut.leftovers.isEmpty)
+    }
+
+    /// 버전 확인 실패(.failed)는 실제 로그인 만료(?)와 구분되며, 반복돼도 3회 재로그인 판정으로 넘어가지 않는다.
+    @Test func unknownVersionFailureStaysTransientAndDoesNotTriggerNeedsLogin() async {
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let expired = Self.expiredCredential(at: t0)
+        let gate = ClaudeSource.CLIRefreshGate(cooldown: 60)
+        for i in 0..<4 {
+            let reading = await ClaudeSource.fetch(
+                now: t0.addingTimeInterval(Double(i * 65)),
+                loadCredential: { .found(expired) },
+                refreshCLI: { .failed },
+                refreshGate: gate,
+                request: { _ in (Self.okBody, Self.okResponse()) }
+            )
+            #expect(reading.status == .failed(CoreL10n.string("claude.refresh_failed")))
+        }
     }
 
     @Test func cooldownAllowsClockRollbackAndDifferentExpiredToken() async {

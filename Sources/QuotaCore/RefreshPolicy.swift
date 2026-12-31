@@ -8,6 +8,8 @@ public enum RefreshPolicy {
     public static let defaultMinutes = 2
     /// 잠자기에서 깨어난 뒤 네트워크가 붙을 때까지 기다리는 시간(초).
     public static let wakeDelay: TimeInterval = 5
+    /// 오프라인에서 온라인으로 바뀐 뒤 DNS·라우팅이 안정될 때까지 기다리는 시간(초).
+    public static let networkReconnectDelay: TimeInterval = 3
     /// 이전 판(v1.2.0 이하)의 단일 간격 UserDefaults 키.
     public static let defaultsKey = "refreshIntervalMinutes"
     /// 서비스별 간격을 저장하는 UserDefaults 키(`[String: Int]`).

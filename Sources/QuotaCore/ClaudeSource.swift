@@ -2,8 +2,8 @@ import Foundation
 
 /// Claude: Claude Code가 키체인에 저장한 OAuth 토큰으로 사용량 조회 주소를 부른다.
 /// 앱이 키체인을 직접 수정하거나 리프레시 토큰을 쓰지 않는다(CLI 로그인이 풀릴 수 있어서다).
-/// 단기 액세스 토큰만 만료되고 리프레시 토큰이 유효할 때는 `claude auth status`를 1회 실행해
-/// CLI 자체가 키체인을 갱신하도록 위임한 뒤 다시 읽는다.
+/// 단기 액세스 토큰만 만료되고 리프레시 토큰이 유효할 때는 `claude plugin list`(실패 시 `claude auth status --json`)를
+/// 1회 실행해 CLI 자체가 키체인을 갱신하도록 위임한 뒤 다시 읽는다.
 public enum ClaudeSource {
     static let keychainService = "Claude Code-credentials"
     static let usageURL = URL(string: "https://api.anthropic.com/api/oauth/usage")!
@@ -66,7 +66,7 @@ public enum ClaudeSource {
         case failed
     }
 
-    /// `claude auth status` 호출을 직렬화하고, 같은 만료 토큰에 대한 쿨다운으로 반복·경합 호출을 막는다.
+    /// Claude CLI 호출을 직렬화하고, 같은 만료 토큰에 대한 쿨다운으로 반복·경합 호출을 막는다.
     actor CLIRefreshGate {
         static let defaultCooldown: TimeInterval = 60
 
@@ -213,6 +213,7 @@ public enum ClaudeSource {
     static func runCLIRefresh(
         executable: String?,
         temporaryRoot: URL = FileManager.default.temporaryDirectory,
+        commandTimeout: TimeInterval = 20,
         isReachable: @Sendable () async -> Bool
     ) async -> CLIRefreshResult {
         guard let claude = executable else { return .notInstalled }
@@ -226,27 +227,42 @@ public enum ClaudeSource {
         }
         defer { try? FileManager.default.removeItem(at: tmp) }
         do {
-            // `claude auth status`는 만료된 단기 액세스 토큰을 CLI 자체 로직으로 갱신해 키체인에 저장한다.
-            // 출력(이메일·조직명 등이 포함될 수 있음)은 보관하지 않고 파이프만 비워 버린다(maxOutput: 0, maxStderr: 0).
-            // 2.1.355는 토큰 서버가 느리면 약 8.5초 뒤 저장하지 않고 스스로 끝난다(가짜 서버로 확인).
+            // Claude Code 2.1.358부터 `claude auth status --json`은 네트워크 호출 없이 로컬 상태만 반환해
+            // 만료된 단기 액세스 토큰을 갱신하지 않는다. `claude plugin list`는 2.1.355·2.1.358 모두에서
+            // CLI 자체 OAuth 갱신을 실행해 키체인에 저장하며, MCP 서버를 띄우지 않고 가볍다.
+            // `plugin list`가 0이 아닌 종료 코드로 끝나면 `claude auth status --json`으로 한 번 폴백한다
+            // (시간 초과·실행 오류·0 종료 후 미갱신에는 추가 명령을 실행하지 않는다).
+            // 출력(이메일·조직명·플러그인 목록 등)은 보관하지 않고 파이프만 비워 버린다(maxOutput: 0, maxStderr: 0).
+            // 2.1.355·2.1.358 모두 토큰 서버가 느리면 약 8.5초 뒤 저장하지 않고 스스로 끝난다(가짜 서버로 확인).
             // 20초 제한은 그보다 길게 두어 앱이 먼저 끊지 않게 할 뿐, CLI가 스스로 끝나는 것은 막지 못한다.
             let environment = ["BROWSER": "/usr/bin/false"]
             let version = try await Shell.run(
                 claude, ["--version"], environment: environment, currentDirectory: tmp, timeout: 10, maxOutput: 256
             )
-            guard version.exitCode == 0 else { return .failed }
-            // 옛 판은 모두 이 형식으로 출력하므로, 읽지 못하면 형식이 바뀐 새 판으로 보고 진행한다.
-            if let found = parseCLIVersion(version.stdout), found.lexicographicallyPrecedes(minimumCLIVersion) {
+            // 2.1.317 이상임이 확인될 때만 갱신 명령을 실행한다. 종료 코드가 0이 아니거나 버전을 판독할 수 없으면
+            // 갱신을 실행하지 않고 일시 실패(.failed)로 돌려 실제 로그인 만료(?)와 구분한다.
+            guard version.exitCode == 0, let found = parseCLIVersion(version.stdout) else { return .failed }
+            if found.lexicographicallyPrecedes(minimumCLIVersion) {
                 return .outdated
             }
-            _ = try await Shell.run(
-                claude, ["auth", "status", "--json"],
+            let pluginList = try await Shell.run(
+                claude, ["plugin", "list"],
                 environment: environment,
                 currentDirectory: tmp,
-                timeout: 20,
+                timeout: commandTimeout,
                 maxOutput: 0,
                 maxStderr: 0
             )
+            if pluginList.exitCode != 0 {
+                _ = try await Shell.run(
+                    claude, ["auth", "status", "--json"],
+                    environment: environment,
+                    currentDirectory: tmp,
+                    timeout: commandTimeout,
+                    maxOutput: 0,
+                    maxStderr: 0
+                )
+            }
             return .completed
         } catch Shell.Failure.notFound {
             return .notInstalled

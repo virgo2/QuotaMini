@@ -9,15 +9,32 @@ public actor QuotaRefresher {
     public typealias ProgressiveFetch = @Sendable ([Service], @escaping OnReading) async -> [QuotaReading]
 
     /// 같은 조회기 안에서 결과의 순서는 시스템 시계가 바뀌어도 증가하는 순번으로 판단한다.
+    /// 여러 진행 중 조회를 합친 스냅샷에서도 각 서비스의 원천 조회 순번(`serviceSequences`)을 보존해
+    /// 이미 반영한 서비스 결과(예: HTTP 429)가 새 병합 순번으로 중복 적용되지 않게 한다.
+    /// `startedServices`는 이 `refreshSnapshot` 호출이 기존 진행 중 조회에 합류하지 않고 실제로 새로 시작한 서비스 집합이다.
     public struct Snapshot: Sendable {
         public let readings: [QuotaReading]
         public let updatedAt: Date
         public let sequence: UInt64
+        public let serviceSequences: [Service: UInt64]
+        public let startedServices: Set<Service>
 
-        public init(readings: [QuotaReading], updatedAt: Date, sequence: UInt64 = 0) {
+        public init(
+            readings: [QuotaReading],
+            updatedAt: Date,
+            sequence: UInt64 = 0,
+            serviceSequences: [Service: UInt64] = [:],
+            startedServices: Set<Service> = []
+        ) {
             self.readings = readings
             self.updatedAt = updatedAt
             self.sequence = sequence
+            self.serviceSequences = serviceSequences
+            self.startedServices = startedServices
+        }
+
+        public func sequence(for service: Service) -> UInt64 {
+            serviceSequences[service] ?? sequence
         }
     }
 
@@ -71,21 +88,42 @@ public actor QuotaRefresher {
         var relevant = inFlight.filter { !$0.services.isDisjoint(with: requestedSet) }
         let covered = relevant.reduce(into: Set<Service>()) { $0.formUnion($1.services) }
         let missing = requested.filter { !covered.contains($0) }
+        let started = Set(missing)
         if !missing.isEmpty { relevant.append(start(missing, onReading: onReading)) }
 
-        // 조회 하나가 요청을 모두 덮으면 그 스냅샷을 그대로 받는다(합류한 호출끼리 같은 순번).
+        // 조회 하나가 요청을 모두 덮으면 그 스냅샷의 순번·결과를 그대로 받되,
+        // `startedServices`에는 이 호출이 실제로 새로 시작한 서비스만 담는다(합류 호출자는 빈 집합).
         if relevant.count == 1, relevant[0].services.isSuperset(of: requestedSet) {
-            return await relevant[0].task.value
+            let snap = await relevant[0].task.value
+            return Snapshot(
+                readings: snap.readings,
+                updatedAt: snap.updatedAt,
+                sequence: snap.sequence,
+                serviceSequences: snap.serviceSequences,
+                startedServices: started
+            )
         }
 
         // 여러 조회에 걸치면 모두 동시에 진행되게 두고, 끝난 결과를 요청 순서대로 합친다.
+        // 각 서비스는 실제 조회 완료 때 부여된 원천 순번을 유지해, 이미 반영된 결과가 중복 집계되지 않게 한다.
         var merged: [Service: QuotaReading] = [:]
+        var mergedSequences: [Service: UInt64] = [:]
         for part in relevant {
-            for reading in await part.task.value.readings where requestedSet.contains(reading.service) {
+            let partSnapshot = await part.task.value
+            for reading in partSnapshot.readings where requestedSet.contains(reading.service) {
+                let seq = partSnapshot.sequence(for: reading.service)
+                if let existingSeq = mergedSequences[reading.service], existingSeq > seq {
+                    continue
+                }
                 merged[reading.service] = reading
+                mergedSequences[reading.service] = seq
             }
         }
-        return publish(requested.compactMap { merged[$0] })
+        return publish(
+            requested.compactMap { merged[$0] },
+            serviceSequences: mergedSequences,
+            startedServices: started
+        )
     }
 
     @discardableResult
@@ -104,19 +142,30 @@ public actor QuotaRefresher {
                 fetched.first { $0.service == service && wanted.contains(service) }
             }
             inFlight.removeAll { $0.id == id }
-            return publish(ordered)
+            return publish(ordered, startedServices: wanted)
         }
         let entry = InFlight(id: id, services: Set(services), task: task)
         inFlight.append(entry)
         return entry
     }
 
-    private func publish(_ readings: [QuotaReading]) -> Snapshot {
+    private func publish(
+        _ readings: [QuotaReading],
+        serviceSequences: [Service: UInt64]? = nil,
+        startedServices: Set<Service> = []
+    ) -> Snapshot {
         let updatedAt = now()
         sequence += 1
+        let perService = serviceSequences ?? Dictionary(uniqueKeysWithValues: readings.map { ($0.service, sequence) })
         latest = readings
         lastUpdated = updatedAt
-        return Snapshot(readings: readings, updatedAt: updatedAt, sequence: sequence)
+        return Snapshot(
+            readings: readings,
+            updatedAt: updatedAt,
+            sequence: sequence,
+            serviceSequences: perService,
+            startedServices: startedServices
+        )
     }
 
     private static func normalized(_ services: [Service]) -> [Service] {

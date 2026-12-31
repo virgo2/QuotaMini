@@ -11,10 +11,19 @@ import SwiftUI
     /// 테스트에서 결정적인 시각 제어를 위해 교체할 수 있는 시계.
     var now: () -> Date = Date.init
     private let onModelChange: () -> Void
-    private var lastAppliedSequence: UInt64 = 0
+    /// 서비스별로 마지막 반영한 스냅샷 순번. 병합 스냅샷에서 이미 반영한 서비스 결과가 중복 적용되지 않게 한다.
+    private var lastAppliedSequenceByService: [Service: UInt64] = [:]
     private(set) var autoRefresher: AutoRefresher!
     /// 진행 중인 `refresh()` 요청 수. 마지막 요청이 끝날 때만 '새로고침 중'을 풀고 다음 자동 갱신을 잡는다.
     private(set) var pendingRefreshes = 0
+    /// 서비스별 진행 중 조회 수. 잠자기 복귀 시 이미 진행 중인 서비스를 중복 요청하지 않도록 추적한다.
+    private var inFlightServiceCounts: [Service: Int] = [:]
+    /// 온라인 복구 감지 후 재조회 완료 전까지 실제로 새로 시작한 서비스를 기록해 중복 호출을 막는다.
+    private var reconnectGeneration: UInt64 = 0
+    private var isTrackingReconnectWindow = false
+    private var servicesAttemptedSinceReconnect: Set<Service> = []
+    /// 다른 조회가 진행 중일 때 도착한 복구 요청을 보류해 두고, 진행 중인 조회가 끝난 뒤 대상을 다시 평가한다.
+    private var pendingNetworkReconnect = false
     /// 서비스별 마지막 조회 완료 시각(개별 주기 계산 기준).
     private(set) var lastAttempted: [Service: Date] = [:]
     /// 서비스별 연속 HTTP 429 횟수.
@@ -39,17 +48,26 @@ import SwiftUI
         defaults: UserDefaults = .standard,
         center: NotificationCenter = NSWorkspace.shared.notificationCenter,
         wakeDelay: TimeInterval = RefreshPolicy.wakeDelay,
+        networkReconnectDelay: TimeInterval = RefreshPolicy.networkReconnectDelay,
+        monitorNetwork: Bool? = nil,
         onModelChange: @escaping () -> Void = {}
     ) {
         self.model = model
         self.refresher = refresher
         self.defaults = defaults
         self.onModelChange = onModelChange
+        // 단위 시험에서 별도 NotificationCenter를 주입할 때는 실제 기기 네트워크 감시를 끄고 결정적으로 시험한다.
+        let shouldMonitorNetwork = monitorNetwork ?? (center === NSWorkspace.shared.notificationCenter)
         self.autoRefresher = AutoRefresher(
             center: center,
             wakeDelay: wakeDelay,
+            networkReconnectDelay: networkReconnectDelay,
+            monitorNetwork: shouldMonitorNetwork,
             action: { [weak self] in self?.refreshDueServices() },
-            wakeAction: { [weak self] in self?.refreshAfterWake() }
+            wakeAction: { [weak self] in self?.refreshAfterWake() },
+            networkReconnectAction: { [weak self] in self?.refreshAfterNetworkReconnect() },
+            onNetworkReconnectScheduled: { [weak self] in self?.handleNetworkReconnectScheduled() },
+            onNetworkReconnectInvalidated: { [weak self] in self?.handleNetworkReconnectInvalidated() }
         )
         autoRefresher.now = { [weak self] in self?.now() ?? Date() }
         model.intervalMinutesByService = RefreshPolicy.sanitizedIntervals(
@@ -74,7 +92,7 @@ import SwiftUI
 
     /// 수동 새로고침 및 최초 조회: 현재 활성화된 모든 서비스를 백오프와 무관하게 조회한다.
     func refresh() {
-        refresh(services: model.enabledServices, updatesLastUpdated: true)
+        refresh(services: model.enabledServices, updatesLastUpdated: true, cancelsWake: true)
     }
 
     /// 정기 자동 갱신 시 호출: 기한이 지난 직전 값을 `-`로 바꾸고, 주기가 도달했고 429 백오프가 지난 활성 서비스만 조회한다.
@@ -89,18 +107,73 @@ import SwiftUI
         refresh(services: due, updatesLastUpdated: true)
     }
 
-    /// 잠자기 복귀 시 호출: 429 백오프 중이거나 1분 안에 조회한 서비스는 건너뛰고 나머지 활성 서비스를 조회한다.
+    /// 잠자기 복귀 시 호출: 429 백오프 중이거나 1분 안에 조회했거나 현재 진행 중인 서비스는 건너뛰고 나머지 활성 서비스를 조회한다.
     func refreshAfterWake() {
         let current = now()
         if expireStaleReadings(at: current) { onModelChange() }
         let eligible = model.enabledServices.filter {
-            !isBackedOff($0, at: current) && !wasAttemptedRecently($0, at: current)
+            !isBackedOff($0, at: current) && !wasAttemptedRecently($0, at: current) && !isInFlight($0)
         }
         guard !eligible.isEmpty else {
             if pendingRefreshes == 0 { scheduleNextRefresh(at: current) }
             return
         }
         refresh(services: eligible, updatesLastUpdated: true)
+    }
+
+    private func isInFlight(_ service: Service) -> Bool {
+        inFlightServiceCounts[service, default: 0] > 0
+    }
+
+    /// 오프라인에서 온라인으로 복구됐을 때 호출(부팅 직후 Wi-Fi 연결 등):
+    /// 아직 정상 값이 없거나(미조회·조회 실패) 직전 값 유지 중인 활성 서비스 중 429 백오프가 아닌 서비스만 즉시 재조회한다.
+    /// 이미 정상 표시 중인 서비스나 `?`(재승인 필요) 상태는 건드리지 않는다.
+    /// 다른 조회가 진행 중이면 합류시키지 않고 보류해 두었다가, 진행 중인 조회가 끝난 뒤 상태를 다시 평가한다.
+    func refreshAfterNetworkReconnect() {
+        if pendingRefreshes > 0 {
+            pendingNetworkReconnect = true
+            return
+        }
+        if !executeNetworkReconnectRefresh() {
+            scheduleNextRefresh(at: now())
+        }
+    }
+
+    private func handleNetworkReconnectScheduled() {
+        reconnectGeneration &+= 1
+        isTrackingReconnectWindow = true
+        servicesAttemptedSinceReconnect.removeAll()
+        pendingNetworkReconnect = false
+    }
+
+    private func handleNetworkReconnectInvalidated() {
+        reconnectGeneration &+= 1
+        isTrackingReconnectWindow = false
+        servicesAttemptedSinceReconnect.removeAll()
+        pendingNetworkReconnect = false
+    }
+
+    /// 복구 대상 서비스를 평가해 필요한 서비스만 한 번 조회한다. 조회를 시작했으면 참.
+    @discardableResult
+    private func executeNetworkReconnectRefresh() -> Bool {
+        let attemptedSinceReconnect = isTrackingReconnectWindow ? servicesAttemptedSinceReconnect : []
+        isTrackingReconnectWindow = false
+        servicesAttemptedSinceReconnect.removeAll()
+
+        let current = now()
+        if expireStaleReadings(at: current) { onModelChange() }
+        let targets = model.enabledServices.filter { service in
+            guard !attemptedSinceReconnect.contains(service) else { return false }
+            guard !isBackedOff(service, at: current) else { return false }
+            if staleFallbacks[service] != nil { return true }
+            switch model.reading(for: service)?.status {
+            case nil, .failed: return true
+            case .ok, .needsLogin: return false
+            }
+        }
+        guard !targets.isEmpty else { return false }
+        refresh(services: targets, updatesLastUpdated: true)
+        return true
     }
 
     /// 지정 시점에 자동 갱신 대상(주기 도래 + 백오프 만료)인 활성 서비스 목록.
@@ -142,22 +215,64 @@ import SwiftUI
     }
 
     /// `updatesLastUpdated`가 거짓이면(새로 켠 서비스만 보충 조회) 결과를 기존 값에 합치고 `마지막 갱신`은 그대로 둔다.
-    private func refresh(services: [Service], updatesLastUpdated: Bool) {
-        autoRefresher.cancel()  // 새 조회가 시작됐으므로 정기·깨어남 예약을 모두 취소하고 끝나면 다시 잡는다
+    /// `cancelsWake`는 모든 활성 서비스를 조회하는 수동 전체 새로고침일 때만 참으로 넘겨,
+    /// 일부 서비스의 복구·정기·보충 조회가 다른 서비스의 잠자기 복귀 예약을 지우지 않게 한다.
+    private func refresh(services: [Service], updatesLastUpdated: Bool, cancelsWake: Bool = false) {
+        if cancelsWake {
+            autoRefresher.cancelRegularRefresh()
+        } else {
+            autoRefresher.cancelScheduled()
+        }
+        let capturedReconnectGeneration = isTrackingReconnectWindow ? reconnectGeneration : nil
+        for service in services {
+            inFlightServiceCounts[service, default: 0] += 1
+        }
         pendingRefreshes += 1
         model.isRefreshing = true
         Task { [weak self, refresher] in
             let snapshot = await refresher.refreshSnapshot(services: services) { [weak self] reading in
                 await self?.showEarly(reading)
             }
-            self?.finishRefresh(snapshot: snapshot, updatesLastUpdated: updatesLastUpdated)
+            self?.finishRefresh(
+                snapshot: snapshot,
+                requestedServices: services,
+                updatesLastUpdated: updatesLastUpdated,
+                reconnectGeneration: capturedReconnectGeneration
+            )
         }
     }
 
-    private func finishRefresh(snapshot: QuotaRefresher.Snapshot, updatesLastUpdated: Bool) {
+    private func finishRefresh(
+        snapshot: QuotaRefresher.Snapshot,
+        requestedServices: [Service],
+        updatesLastUpdated: Bool,
+        reconnectGeneration capturedGeneration: UInt64?
+    ) {
+        for service in requestedServices {
+            let remaining = (inFlightServiceCounts[service] ?? 0) - 1
+            if remaining > 0 {
+                inFlightServiceCounts[service] = remaining
+            } else {
+                inFlightServiceCounts.removeValue(forKey: service)
+            }
+        }
+        // 복구 감지 이후 실제로 새 조회를 시작한 서비스(`startedServices`)만 중복 방지 목록에 넣는다.
+        // 복구 전 진행 중이던 조회에 합류만 한 서비스는 제외하지 않아 복구 시 다시 조회할 수 있게 한다.
+        if let capturedGeneration, isTrackingReconnectWindow, capturedGeneration == reconnectGeneration {
+            servicesAttemptedSinceReconnect.formUnion(snapshot.startedServices)
+        }
         pendingRefreshes -= 1
         applyIfNewer(snapshot, updatesLastUpdated: updatesLastUpdated)
         guard pendingRefreshes == 0 else { return }
+        if pendingNetworkReconnect {
+            pendingNetworkReconnect = false
+            if !autoRefresher.isAsleep && !autoRefresher.isOffline {
+                if executeNetworkReconnectRefresh() { return }
+            } else {
+                isTrackingReconnectWindow = false
+                servicesAttemptedSinceReconnect.removeAll()
+            }
+        }
         model.isRefreshing = false
         scheduleNextRefresh(at: now())
     }
@@ -178,20 +293,27 @@ import SwiftUI
     }
 
     /// 같은 조회에 합류한 호출이나 뒤늦게 도착한 옛 결과는 화면을 다시 그리지 않는다.
+    /// 서비스별 원천 순번을 대조해 병합 스냅샷에서도 이미 반영한 서비스 결과(예: HTTP 429)를 중복 적용하지 않는다.
     /// 결과에 든 서비스만 바꾸고 나머지 활성 서비스 값은 유지한다. 조회 도중 끈 서비스의 결과는 되살리지 않는다.
     /// 일시 실패(.failed) 시 최근 정상 값(.ok)이 유효 시간 이내면 메뉴바 값을 유지하고 팝오버에 지연 사유를 남긴다.
     func applyIfNewer(_ snapshot: QuotaRefresher.Snapshot, updatesLastUpdated: Bool = true) {
-        guard snapshot.sequence > lastAppliedSequence else { return }
-        lastAppliedSequence = snapshot.sequence
         let fresh = Dictionary(snapshot.readings.map { ($0.service, $0) }, uniquingKeysWith: { _, last in last })
         let referenceTime = snapshot.updatedAt
 
+        var appliedAny = false
         var updatedReadings: [QuotaReading] = []
         for service in model.enabledServices {
             guard let incoming = fresh[service] else {
                 if let existing = model.reading(for: service) { updatedReadings.append(existing) }
                 continue
             }
+            let incomingSeq = snapshot.sequence(for: service)
+            guard incomingSeq > (lastAppliedSequenceByService[service] ?? 0) else {
+                if let existing = model.reading(for: service) { updatedReadings.append(existing) }
+                continue
+            }
+            lastAppliedSequenceByService[service] = incomingSeq
+            appliedAny = true
 
             lastAttempted[service] = referenceTime
             updateBackoff(for: service, reading: incoming, at: referenceTime)
@@ -214,6 +336,7 @@ import SwiftUI
                 }
             }
         }
+        guard appliedAny else { return }
 
         model.readings = updatedReadings
         // 이번 결과에 없는 서비스도 유지 기한이 지났으면 함께 `-`로 바꾼다.

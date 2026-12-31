@@ -6,8 +6,8 @@ import QuotaCore
 public enum StatusBarRenderer {
     /// 로고 틀 크기. SVG 안쪽 여백(약 10%)을 빼면 보이는 로고 높이는 약 12.5pt(캡처와 같음).
     public static let iconSize: CGFloat = 15
-    /// 로고 틀과 숫자 틀 사이. 로고 여백·숫자 옆 여백이 더해져 보이는 간격은 약 4pt(2배율 미리보기에서 측정).
-    public static let iconToText: CGFloat = 0.5
+    /// 기본 로고 틀과 숫자 틀 사이(Codex·Claude). Antigravity는 축소 보정(`0.86`)으로 자체 여백이 생겨 `1.0pt`를 쓴다.
+    public static let iconToText: CGFloat = 2.0
     /// 앞 숫자 틀과 다음 로고 틀 사이. 100%처럼 세 자리일 때도 다음 서비스 로고와 구분되도록 여유를 둔다.
     public static let itemGap: CGFloat = 5.5
     public static let fontSize: CGFloat = 13
@@ -15,6 +15,15 @@ public enum StatusBarRenderer {
     public static let pendingLabel = "…"
     /// 숫자 칸이 적어도 차지하는 폭의 기준 문자열(고정폭 숫자 두 자리).
     static let minWidthLabel = "00%"
+
+    /// 서비스별 로고 틀과 숫자 틀 사이 간격.
+    /// Antigravity는 `opticalScale`(0.86)로 슬롯 안에 좌우 여백이 약 1pt 더 생기므로 간격을 1.0pt로 맞춰 시각 균형을 맞춘다.
+    public static func iconToText(for service: Service) -> CGFloat {
+        switch service {
+        case .antigravity: 1.0
+        case .codex, .claude: iconToText
+        }
+    }
 
     public struct Item: Equatable, Sendable {
         public let service: Service
@@ -72,7 +81,7 @@ public enum StatusBarRenderer {
         for (i, item) in items.enumerated() {
             if i > 0 { x += itemGap }
             let iconRect = CGRect(x: x, y: iconY, width: iconSize, height: iconSize)
-            x += iconSize + iconToText
+            x += iconSize + iconToText(for: item.service)
             let w = max(minTextWidth, ceil((item.label as NSString).size(withAttributes: attrs).width))
             slots.append(.init(service: item.service, label: item.label, iconRect: iconRect,
                                textOrigin: CGPoint(x: x, y: textY), textWidth: w))

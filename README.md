@@ -24,10 +24,10 @@ A tiny macOS menu bar app that shows how much of your **5-hour usage window** is
   (1, 2, or 5 minutes; default 2m for Codex and Antigravity, 5m for Claude), **Launch at Login**,
   **Refresh Now**, **Quit**, and the app version.
 - Hide the services you don't use. Hidden services are never queried.
-- Refreshes shortly after your Mac wakes from sleep. No Dock icon.
+- Refreshes shortly after your Mac wakes from sleep. After detecting a network reconnection, QuotaMini schedules a retry for failed lookups that aren't rate-limited. No Dock icon.
 - English and Korean, following your system language.
 - Light and dark app icons.
-- Built with Swift, AppKit, and SwiftUI only — no third-party dependencies.
+- Built with Swift and Apple frameworks, with no third-party dependencies.
 
 ## Requirements
 - macOS 14 Sonoma or later (Universal: Apple Silicon and Intel).
@@ -55,10 +55,12 @@ tokens itself, and it sends each token only to that provider's own usage endpoin
 has fully expired, QuotaMini shows `?` and offers to run that CLI's login command for you.
 
 Claude's access token lasts only about 8 hours. When it has expired but the refresh token is still
-valid, QuotaMini runs `claude auth status` so that Claude Code refreshes the token itself. It does
-this only when Anthropic's server is reachable and Claude Code is 2.1.317 or later (older versions
-could sign you out during a slow refresh). In rare cases, such as a very slow sign-in server,
-Claude Code may exit before saving the new token, and you may need to sign in again.
+valid, QuotaMini runs `claude plugin list` so that Claude Code refreshes the token itself. If
+`claude plugin list` exits with a nonzero status, QuotaMini tries `claude auth status --json` once.
+It does this only when Anthropic's server is reachable and `claude --version` confirms Claude Code
+is 2.1.317 or later (older versions could sign you out during a slow refresh). In rare cases, such
+as a very slow sign-in server, Claude Code may exit before saving the new token, and you may need
+to sign in again.
 
 | Service | Sign-in data (read only) | Request |
 |---|---|---|

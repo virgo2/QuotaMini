@@ -237,9 +237,12 @@ import Testing
             #expect(gap >= 5 && gap <= 7, "100% 뒤에서도 구분되면서 촘촘해야 함")
         }
         for s in layout.slots {
-            #expect(abs(s.textOrigin.x - s.iconRect.maxX - StatusBarRenderer.iconToText) < 0.001)
+            #expect(abs(s.textOrigin.x - s.iconRect.maxX - StatusBarRenderer.iconToText(for: s.service)) < 0.001)
             #expect(s.iconRect.minY >= 0 && s.iconRect.maxY <= 24)
         }
+        #expect(StatusBarRenderer.iconToText(for: .codex) == 2.0)
+        #expect(StatusBarRenderer.iconToText(for: .claude) == 2.0)
+        #expect(StatusBarRenderer.iconToText(for: .antigravity) == 1.0)
         let last = layout.slots[2]
         #expect(layout.size.width == ceil(last.textOrigin.x + last.textWidth))
     }
@@ -268,15 +271,17 @@ import Testing
         #expect(oneDigit > 0 && oneDigit <= 9)
     }
 
-    /// 빈 자리는 숫자 뒤에 둔다: 로고→숫자 간격은 라벨과 상관없이 같다.
+    /// 빈 자리는 숫자 뒤에 둔다: 로고→숫자 간격은 라벨과 상관없이 각 서비스의 지정 간격과 같다.
     @Test func paddingGoesAfterLabel() {
         let items = [StatusBarRenderer.Item(service: .codex, label: "5%"),
-                     StatusBarRenderer.Item(service: .claude, label: "64%")]
+                     StatusBarRenderer.Item(service: .claude, label: "64%"),
+                     StatusBarRenderer.Item(service: .antigravity, label: "8%")]
         let layout = StatusBarRenderer.layout(for: items, height: 24)
         for s in layout.slots {
-            #expect(abs(s.textOrigin.x - s.iconRect.maxX - StatusBarRenderer.iconToText) < 0.001)
+            #expect(abs(s.textOrigin.x - s.iconRect.maxX - StatusBarRenderer.iconToText(for: s.service)) < 0.001)
         }
         #expect(layout.slots[0].textWidth == layout.slots[1].textWidth)
+        #expect(layout.slots[1].textWidth == layout.slots[2].textWidth)
     }
 
     @MainActor @Test func imageIsTemplateWithAccessibilityText() {

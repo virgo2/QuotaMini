@@ -153,6 +153,9 @@ private actor Counter {
         #expect(sa.readings.map(\.service) == [.codex])
         #expect(sb.readings.map(\.service) == Service.allCases)
         #expect(sc.readings.map(\.service) == [.codex, .claude])
+        #expect(sa.startedServices == [.codex])
+        #expect(sb.startedServices == [.claude, .antigravity], "합류한 codex는 제외하고 새로 시작한 서비스만 기록")
+        #expect(sc.startedServices.isEmpty, "기존 진행 중 조회에만 합류한 호출자는 빈 집합")
         #expect(await refresher.isRefreshing == false)
     }
 }

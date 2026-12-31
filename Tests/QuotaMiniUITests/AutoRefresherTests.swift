@@ -146,6 +146,47 @@ import Testing
         await waitUntil { counter.count >= 1 }
         #expect(counter.count == 1)
     }
+
+    /// 오프라인 → 온라인 전환 시에만 짧은 대기 뒤 재조회하고, 초기 온라인·재끊김·잠자기·취소 시에는 실행하지 않는다.
+    @Test func networkReconnectFiresOnlyAfterOfflineTransition() async {
+        let center = NotificationCenter()
+        let reconnects = Counter()
+        let r = AutoRefresher(
+            center: center,
+            wakeDelay: 0.1,
+            networkReconnectDelay: 0.08,
+            monitorNetwork: false,
+            action: {},
+            networkReconnectAction: { reconnects.count += 1 }
+        )
+        r.start()
+        defer { r.stop() }
+
+        // 처음부터 온라인이면 아무것도 하지 않는다.
+        r.handleNetworkPathSatisfied(true)
+        await settle(0.15)
+        #expect(reconnects.count == 0)
+
+        // 오프라인 → 온라인 → 대기 중 다시 오프라인이면 취소된다.
+        r.handleNetworkPathSatisfied(false)
+        r.handleNetworkPathSatisfied(true)
+        r.handleNetworkPathSatisfied(false)
+        await settle(0.15)
+        #expect(reconnects.count == 0)
+
+        // 오프라인 → 온라인으로 안정화되면 1회 실행된다.
+        r.handleNetworkPathSatisfied(true)
+        await waitUntil { reconnects.count >= 1 }
+        await settle(0.12)
+        #expect(reconnects.count == 1)
+
+        // 잠자기 중 온라인 전환은 무시된다.
+        r.handleNetworkPathSatisfied(false)
+        center.post(name: NSWorkspace.willSleepNotification, object: nil)
+        r.handleNetworkPathSatisfied(true)
+        await settle(0.15)
+        #expect(reconnects.count == 1)
+    }
 }
 
 @MainActor @Suite struct RefreshCoordinatorTests {
@@ -198,6 +239,12 @@ import Testing
 
     private func waitUntil(_ condition: () -> Bool) async {
         for _ in 0..<100 where !condition() {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    private func waitUntilAsync(_ condition: () async -> Bool) async {
+        for _ in 0..<100 where await !condition() {
             try? await Task.sleep(for: .milliseconds(20))
         }
     }
@@ -885,6 +932,745 @@ import Testing
         clock.current = clock.current.addingTimeInterval(2 * 60)
         try? await Task.sleep(for: .milliseconds(200))
         #expect(await counter.batches.count == 1)
+    }
+
+    /// 네트워크 복구 시 실패(`.failed`)·비429 직전값 유지 서비스만 재조회하고, 정상(`.ok`)·재승인(`?`)·429 백오프 서비스는 건너뛴다.
+    @Test func networkReconnectRetriesOnlyRecoverableNonBackedOffServices() async {
+        actor Phase {
+            var step = 0
+            func set(_ v: Int) { step = v }
+        }
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let clock = TestClock(Date(timeIntervalSince1970: 60_000_000))
+        let counter = FetchCounter()
+        let phase = Phase()
+        let refresher = QuotaRefresher(now: { clock.current }) { services in
+            await counter.hit(services)
+            let currentStep = await phase.step
+            return services.map { service in
+                switch (currentStep, service) {
+                case (0, .codex):
+                    return QuotaReading(service: .codex, status: .ok(remainingPercent: 70, resetsAt: nil), fetchedAt: clock.current)
+                case (0, .claude):
+                    return QuotaReading(service: .claude, status: .failed("네트워크 오류"), fetchedAt: clock.current)
+                case (0, .antigravity):
+                    return QuotaReading(service: .antigravity, status: .needsLogin("agy 로그인 필요"), fetchedAt: clock.current)
+                case (2, .claude):
+                    return QuotaReading(service: .claude, status: .failed("HTTP 429"), fetchedAt: clock.current, isRateLimited: true)
+                case (2, .codex):
+                    return QuotaReading(service: .codex, status: .failed("네트워크 오류"), fetchedAt: clock.current)
+                default:
+                    return QuotaReading(service: service, status: .ok(remainingPercent: 88, resetsAt: nil), fetchedAt: clock.current)
+                }
+            }
+        }
+        let coordinator = RefreshCoordinator(
+            refresher: refresher, defaults: defaults, center: NotificationCenter(),
+            networkReconnectDelay: 0.05, monitorNetwork: false
+        )
+        coordinator.now = { clock.current }
+        defer { coordinator.stop() }
+
+        // 1) 초기 조회: Codex = 정상(70%), Claude = 네트워크 실패(-), Antigravity = 재승인 필요(?)
+        coordinator.refresh()
+        await waitUntil { !coordinator.model.isRefreshing }
+
+        // 2) 네트워크 복구 → 실패한 Claude만 재조회해 정상(88%)으로 회복
+        await phase.set(1)
+        coordinator.refreshAfterNetworkReconnect()
+        await waitUntil { !coordinator.model.isRefreshing }
+        #expect(await counter.batches.last == [.claude])
+        #expect(coordinator.model.reading(for: .claude)?.status == .ok(remainingPercent: 88, resetsAt: nil))
+
+        // 3) Claude 429 백오프(직전값 유지) + Codex 네트워크 실패(직전값 유지) 상태에서 네트워크 복구
+        //    → 429 백오프 중인 Claude는 건너뛰고 비429 직전값 유지 중인 Codex만 재조회
+        clock.current = clock.current.addingTimeInterval(30)
+        await phase.set(2)
+        coordinator.refresh()
+        await waitUntil { !coordinator.model.isRefreshing }
+        #expect(coordinator.isBackedOff(.claude, at: clock.current))
+        #expect(coordinator.model.staleFailures[.codex] == "네트워크 오류")
+
+        await phase.set(3)
+        coordinator.refreshAfterNetworkReconnect()
+        await waitUntil { !coordinator.model.isRefreshing }
+        #expect(await counter.batches.last == [.codex])
+        #expect(coordinator.model.reading(for: .codex)?.status == .ok(remainingPercent: 88, resetsAt: nil))
+        #expect(coordinator.model.staleFailures[.codex] == nil)
+    }
+
+    /// 부팅 직후 오프라인으로 실패한 뒤 인터넷이 연결되면 5분 주기를 기다리지 않고 즉시 회복한다.
+    @Test func bootOfflineThenReconnectRecoversImmediately() async {
+        actor OnlineFlag {
+            var online = false
+            func set(_ v: Bool) { online = v }
+        }
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let flag = OnlineFlag()
+        let counter = FetchCounter()
+        let refresher = QuotaRefresher { services in
+            await counter.hit(services)
+            let isOnline = await flag.online
+            return services.map { service in
+                isOnline
+                    ? QuotaReading(service: service, status: .ok(remainingPercent: 91, resetsAt: nil))
+                    : QuotaReading(service: service, status: .failed("네트워크 오류"))
+            }
+        }
+        let coordinator = RefreshCoordinator(
+            refresher: refresher, defaults: defaults, center: NotificationCenter(),
+            networkReconnectDelay: 0.05, monitorNetwork: false
+        )
+        coordinator.start()
+        defer { coordinator.stop() }
+
+        coordinator.autoRefresher.handleNetworkPathSatisfied(false)
+        await waitUntil { !coordinator.model.isRefreshing }
+        #expect(coordinator.model.reading(for: .claude)?.status == .failed("네트워크 오류"))
+
+        await flag.set(true)
+        coordinator.autoRefresher.handleNetworkPathSatisfied(true)
+        await waitUntil { coordinator.model.reading(for: .claude)?.status == .ok(remainingPercent: 91, resetsAt: nil) }
+        #expect(await counter.batches.count == 2)
+        #expect(coordinator.model.reading(for: .codex)?.status == .ok(remainingPercent: 91, resetsAt: nil))
+        #expect(coordinator.model.reading(for: .antigravity)?.status == .ok(remainingPercent: 91, resetsAt: nil))
+    }
+
+    /// 최초 전체 조회 도중 Claude가 먼저 실패하고 다른 서비스가 늦게 끝나는 사이 네트워크가 복구돼도,
+    /// 첫 묶음 종료 후 실패한 Claude만 새로 한 번 조회해 정상값으로 회복한다.
+    @Test func networkReconnectDuringSlowInitialFetchRetriesFailedServiceAfterCompletion() async {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let counter = FetchCounter()
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let refresher = QuotaRefresher(progressiveFetch: { services, onReading in
+            await counter.hit(services)
+            let isFirst = await counter.count == 1
+            if isFirst {
+                let claudeFailed = QuotaReading(service: .claude, status: .failed("네트워크 오류"))
+                await onReading(claudeFailed)
+                for await _ in gate { break }
+                return [
+                    QuotaReading(service: .codex, status: .ok(remainingPercent: 80, resetsAt: nil)),
+                    claudeFailed,
+                    QuotaReading(service: .antigravity, status: .ok(remainingPercent: 80, resetsAt: nil)),
+                ]
+            }
+            return services.map { QuotaReading(service: $0, status: .ok(remainingPercent: 85, resetsAt: nil)) }
+        })
+        let coordinator = RefreshCoordinator(
+            refresher: refresher, defaults: defaults, center: NotificationCenter(),
+            networkReconnectDelay: 0.05, monitorNetwork: false
+        )
+        coordinator.start()
+        defer { coordinator.stop() }
+
+        coordinator.autoRefresher.handleNetworkPathSatisfied(false)
+        await waitUntil { coordinator.model.reading(for: .claude) != nil }
+        #expect(coordinator.model.reading(for: .claude)?.status == .failed("네트워크 오류"))
+
+        // 첫 조회가 아직 끝나기 전에 온라인 전환 후 복구 대기 시간이 지난다.
+        coordinator.autoRefresher.handleNetworkPathSatisfied(true)
+        try? await Task.sleep(for: .milliseconds(120))
+
+        // 첫 묶음 완료를 풀어 주면 실패한 Claude만 새로 한 번 조회해 회복해야 한다.
+        release.yield()
+        await waitUntil { !coordinator.model.isRefreshing }
+        try? await Task.sleep(for: .milliseconds(100))
+
+        #expect(await counter.batches == [[.codex, .claude, .antigravity], [.claude]])
+        #expect(coordinator.model.reading(for: .claude)?.status == .ok(remainingPercent: 85, resetsAt: nil))
+        #expect(coordinator.model.reading(for: .codex)?.status == .ok(remainingPercent: 80, resetsAt: nil))
+        #expect(coordinator.model.reading(for: .antigravity)?.status == .ok(remainingPercent: 80, resetsAt: nil))
+    }
+
+    /// 복구 대기 중 다른 서비스의 정기 조회가 시작돼도 실패한 서비스의 복구 예약은 취소되지 않는다.
+    @Test func unrelatedPeriodicRefreshDoesNotCancelNetworkReconnect() async {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let clock = TestClock(Date(timeIntervalSince1970: 70_000_000))
+        let counter = FetchCounter()
+        let refresher = QuotaRefresher(now: { clock.current }) { services in
+            await counter.hit(services)
+            let isFirst = await counter.count == 1
+            return services.map { service in
+                if isFirst, service == .claude {
+                    return QuotaReading(service: .claude, status: .failed("네트워크 오류"), fetchedAt: clock.current)
+                }
+                return QuotaReading(service: service, status: .ok(remainingPercent: 82, resetsAt: nil), fetchedAt: clock.current)
+            }
+        }
+        let coordinator = RefreshCoordinator(
+            refresher: refresher, defaults: defaults, center: NotificationCenter(),
+            networkReconnectDelay: 0.08, monitorNetwork: false
+        )
+        coordinator.now = { clock.current }
+        coordinator.start()
+        defer { coordinator.stop() }
+        await waitUntil { !coordinator.model.isRefreshing }
+        #expect(coordinator.model.reading(for: .claude)?.status == .failed("네트워크 오류"))
+
+        // 복구 대기 중 시계를 120초로 옮겨 Codex·Antigravity 정기 조회를 시작한다.
+        coordinator.autoRefresher.handleNetworkPathSatisfied(false)
+        coordinator.autoRefresher.handleNetworkPathSatisfied(true)
+        clock.current = clock.current.addingTimeInterval(2 * 60)
+        coordinator.refreshDueServices()
+
+        await waitUntil { coordinator.model.reading(for: .claude)?.status == .ok(remainingPercent: 82, resetsAt: nil) }
+        await waitUntil { !coordinator.model.isRefreshing }
+
+        #expect(await counter.batches == [
+            [.codex, .claude, .antigravity],
+            [.codex, .antigravity],
+            [.claude],
+        ])
+    }
+
+    /// 복구 대기 중 새로 켠 서비스의 보충 조회도 다른 서비스의 복구 예약을 지우지 않는다.
+    @Test func enablingServiceDoesNotCancelNetworkReconnectForOtherService() async {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["codex", "claude"], forKey: ServicePreferences.defaultsKey)
+        let counter = FetchCounter()
+        let refresher = QuotaRefresher { services in
+            await counter.hit(services)
+            let isFirst = await counter.count == 1
+            return services.map { service in
+                if isFirst, service == .claude {
+                    return QuotaReading(service: .claude, status: .failed("네트워크 오류"))
+                }
+                return QuotaReading(service: service, status: .ok(remainingPercent: 79, resetsAt: nil))
+            }
+        }
+        let coordinator = RefreshCoordinator(
+            refresher: refresher, defaults: defaults, center: NotificationCenter(),
+            networkReconnectDelay: 0.08, monitorNetwork: false
+        )
+        coordinator.start()
+        defer { coordinator.stop() }
+        await waitUntil { !coordinator.model.isRefreshing }
+
+        coordinator.autoRefresher.handleNetworkPathSatisfied(false)
+        coordinator.autoRefresher.handleNetworkPathSatisfied(true)
+        coordinator.setService(.antigravity, enabled: true)
+
+        await waitUntil { coordinator.model.reading(for: .claude)?.status == .ok(remainingPercent: 79, resetsAt: nil) }
+        await waitUntil { !coordinator.model.isRefreshing }
+
+        #expect(await counter.batches == [[.codex, .claude], [.antigravity], [.claude]])
+        #expect(coordinator.model.reading(for: .antigravity)?.status == .ok(remainingPercent: 79, resetsAt: nil))
+    }
+
+    /// 정기 조회 진행 중 복구 요청이 겹칠 때 Codex의 실제 HTTP 429 한 건은 1회(5분)만 집계되고,
+    /// 백오프 중 추가 호출은 0회이며 만료 후 실제 두 번째 연속 429는 2회(10분)가 된다.
+    @Test func rateLimitDuringOverlappingPeriodicAndReconnectCountsOnce() async {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let clock = TestClock(Date(timeIntervalSince1970: 80_000_000))
+        let counter = FetchCounter()
+        let (periodicGate, releasePeriodic) = AsyncStream<Void>.makeStream()
+        let (claudeGate, releaseClaude) = AsyncStream<Void>.makeStream()
+        let refresher = QuotaRefresher(now: { clock.current }) { services in
+            await counter.hit(services)
+            let batch = await counter.count
+            if batch == 2 {
+                for await _ in periodicGate { break }
+            } else if batch == 3 {
+                for await _ in claudeGate { break }
+            }
+            return services.map { service in
+                if batch == 1, service != .antigravity {
+                    return QuotaReading(service: service, status: .failed("네트워크 오류"), fetchedAt: clock.current)
+                }
+                if (batch == 2 || batch == 5), service == .codex {
+                    return QuotaReading(
+                        service: .codex, status: .failed("HTTP 429"), fetchedAt: clock.current, isRateLimited: true
+                    )
+                }
+                return QuotaReading(service: service, status: .ok(remainingPercent: 80, resetsAt: nil), fetchedAt: clock.current)
+            }
+        }
+        let coordinator = RefreshCoordinator(
+            refresher: refresher, defaults: defaults, center: NotificationCenter(),
+            networkReconnectDelay: 0.05, monitorNetwork: false
+        )
+        coordinator.now = { clock.current }
+        coordinator.start()
+        defer { coordinator.stop() }
+        await waitUntil { !coordinator.model.isRefreshing }
+
+        // t=+120초: Codex·Antigravity 정기 조회 시작(진행 중) + 복구 요청 발생
+        let t120 = clock.current.addingTimeInterval(2 * 60)
+        clock.current = t120
+        coordinator.refreshDueServices()
+        await waitUntilAsync { await counter.count == 2 }
+
+        coordinator.autoRefresher.handleNetworkPathSatisfied(false)
+        coordinator.autoRefresher.handleNetworkPathSatisfied(true)
+        try? await Task.sleep(for: .milliseconds(100))
+
+        // Codex 429를 담은 정기 조회가 먼저 끝나고, 이어서 Claude 조회가 끝난다.
+        releasePeriodic.yield()
+        await waitUntilAsync { await counter.count == 3 }
+        releaseClaude.yield()
+        await waitUntil { !coordinator.model.isRefreshing }
+
+        #expect(await counter.batches == [
+            [.codex, .claude, .antigravity],
+            [.codex, .antigravity],
+            [.claude],
+        ])
+        #expect(coordinator.consecutiveRateLimits[.codex] == 1)
+        #expect(coordinator.backoffUntil[.codex] == t120.addingTimeInterval(5 * 60))
+        #expect(coordinator.model.reading(for: .claude)?.status == .ok(remainingPercent: 80, resetsAt: nil))
+
+        // 첫 백오프 중(t=+240초) 정기 조회·복구 요청 모두 Codex를 추가 호출하지 않는다.
+        clock.current = t120.addingTimeInterval(2 * 60)
+        coordinator.refreshDueServices()
+        await waitUntil { !coordinator.model.isRefreshing }
+        #expect(await counter.batches.last == [.antigravity])
+        coordinator.refreshAfterNetworkReconnect()
+        await waitUntil { !coordinator.model.isRefreshing }
+        #expect(await counter.batches.count == 4, "백오프 중인 Codex는 복구 시에도 건너뜀")
+
+        // 첫 백오프 만료(t=+420초) 후 실제 두 번째 연속 429는 횟수 2, 대기 10분이 된다.
+        let t420 = t120.addingTimeInterval(5 * 60)
+        clock.current = t420
+        coordinator.refreshDueServices()
+        await waitUntil { !coordinator.model.isRefreshing }
+        #expect(await counter.batches.count == 5)
+        #expect((await counter.batches.last)?.contains(.codex) == true)
+        #expect(coordinator.consecutiveRateLimits[.codex] == 2)
+        #expect(coordinator.backoffUntil[.codex] == t420.addingTimeInterval(10 * 60))
+    }
+
+    /// 진행 중 부분 조회에 수동 전체 새로고침이 겹쳐 `QuotaRefresher`가 결과를 합칠 때도
+    /// 이미 반영한 Codex HTTP 429는 원천 순번으로 걸러져 1회(5분)만 집계된다.
+    @Test func overlappingManualRefreshDoesNotDoubleCountRateLimit() async {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let clock = TestClock(Date(timeIntervalSince1970: 85_000_000))
+        let counter = FetchCounter()
+        let (periodicGate, releasePeriodic) = AsyncStream<Void>.makeStream()
+        let (claudeGate, releaseClaude) = AsyncStream<Void>.makeStream()
+        let refresher = QuotaRefresher(now: { clock.current }) { services in
+            await counter.hit(services)
+            let batch = await counter.count
+            if batch == 2 {
+                for await _ in periodicGate { break }
+            } else if batch == 3 {
+                for await _ in claudeGate { break }
+            }
+            return services.map { service in
+                if batch == 2, service == .codex {
+                    return QuotaReading(
+                        service: .codex, status: .failed("HTTP 429"), fetchedAt: clock.current, isRateLimited: true
+                    )
+                }
+                return QuotaReading(service: service, status: .ok(remainingPercent: 80, resetsAt: nil), fetchedAt: clock.current)
+            }
+        }
+        let coordinator = RefreshCoordinator(
+            refresher: refresher, defaults: defaults, center: NotificationCenter(), monitorNetwork: false
+        )
+        coordinator.now = { clock.current }
+        coordinator.start()
+        defer { coordinator.stop() }
+        await waitUntil { !coordinator.model.isRefreshing }
+
+        let t120 = clock.current.addingTimeInterval(2 * 60)
+        clock.current = t120
+        coordinator.refreshDueServices()
+        await waitUntilAsync { await counter.count == 2 }
+
+        // 정기 조회([codex, antigravity]) 진행 중 수동 전체 새로고침 → claude만 새로 조회하고 결과를 병합한다.
+        coordinator.refresh()
+        await waitUntilAsync { await counter.count == 3 }
+
+        releasePeriodic.yield()
+        try? await Task.sleep(for: .milliseconds(50))
+        releaseClaude.yield()
+        await waitUntil { !coordinator.model.isRefreshing }
+
+        #expect(await counter.batches == [
+            [.codex, .claude, .antigravity],
+            [.codex, .antigravity],
+            [.claude],
+        ])
+        #expect(coordinator.consecutiveRateLimits[.codex] == 1)
+        #expect(coordinator.backoffUntil[.codex] == t120.addingTimeInterval(5 * 60))
+    }
+
+    /// 재단절·잠자기·정지 시 보류된 복구 예약이 무효화되고, 복구 후 이미 새로 조회한 서비스는 중복 호출하지 않는다.
+    @Test func networkReconnectInvalidationAndDeduplicationAfterReconnect() async {
+        // 1) 진행 중 조회 도중 보류된 복구 요청은 조회가 끝나기 전에 재단절되면 실행되지 않는다.
+        do {
+            let (defaults, suite) = makeDefaults()
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let counter = FetchCounter()
+            let (gate, release) = AsyncStream<Void>.makeStream()
+            let refresher = QuotaRefresher { services in
+                await counter.hit(services)
+                for await _ in gate { break }
+                return services.map { QuotaReading(service: $0, status: .failed("네트워크 오류")) }
+            }
+            let coordinator = RefreshCoordinator(
+                refresher: refresher, defaults: defaults, center: NotificationCenter(),
+                networkReconnectDelay: 0.04, monitorNetwork: false
+            )
+            coordinator.start()
+            defer { coordinator.stop() }
+            await waitUntilAsync { await counter.count == 1 }
+
+            coordinator.autoRefresher.handleNetworkPathSatisfied(false)
+            coordinator.autoRefresher.handleNetworkPathSatisfied(true)
+            try? await Task.sleep(for: .milliseconds(100))
+            // 조회가 끝나기 전에 다시 오프라인으로 전환 → 보류된 복구 무효화
+            coordinator.autoRefresher.handleNetworkPathSatisfied(false)
+            release.yield()
+            await waitUntil { !coordinator.model.isRefreshing }
+            try? await Task.sleep(for: .milliseconds(100))
+            #expect(await counter.count == 1, "재단절 후에는 보류된 복구 재조회가 실행되지 않아야 함")
+        }
+
+        // 2) 진행 중 조회 도중 보류된 복구 요청은 잠자기(willSleep) 또는 정지(stop) 시 실행되지 않는다.
+        do {
+            let (defaults, suite) = makeDefaults()
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let center = NotificationCenter()
+            let counter = FetchCounter()
+            let (gate, release) = AsyncStream<Void>.makeStream()
+            let refresher = QuotaRefresher { services in
+                await counter.hit(services)
+                for await _ in gate { break }
+                return services.map { QuotaReading(service: $0, status: .failed("네트워크 오류")) }
+            }
+            let coordinator = RefreshCoordinator(
+                refresher: refresher, defaults: defaults, center: center,
+                networkReconnectDelay: 0.04, monitorNetwork: false
+            )
+            coordinator.start()
+            defer { coordinator.stop() }
+            await waitUntilAsync { await counter.count == 1 }
+
+            coordinator.autoRefresher.handleNetworkPathSatisfied(false)
+            coordinator.autoRefresher.handleNetworkPathSatisfied(true)
+            try? await Task.sleep(for: .milliseconds(100))
+            center.post(name: NSWorkspace.willSleepNotification, object: nil)
+            release.yield()
+            await waitUntil { !coordinator.model.isRefreshing }
+            try? await Task.sleep(for: .milliseconds(100))
+            #expect(await counter.count == 1, "잠자기 진입 후에는 보류된 복구 재조회가 실행되지 않아야 함")
+        }
+
+        // 2-b) 진행 중 조회 도중 보류된 복구 요청은 stop() 시 실행되지 않는다.
+        do {
+            let (defaults, suite) = makeDefaults()
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let counter = FetchCounter()
+            let (gate, release) = AsyncStream<Void>.makeStream()
+            let refresher = QuotaRefresher { services in
+                await counter.hit(services)
+                for await _ in gate { break }
+                return services.map { QuotaReading(service: $0, status: .failed("네트워크 오류")) }
+            }
+            let coordinator = RefreshCoordinator(
+                refresher: refresher, defaults: defaults, center: NotificationCenter(),
+                networkReconnectDelay: 0.04, monitorNetwork: false
+            )
+            coordinator.start()
+            await waitUntilAsync { await counter.count == 1 }
+
+            coordinator.autoRefresher.handleNetworkPathSatisfied(false)
+            coordinator.autoRefresher.handleNetworkPathSatisfied(true)
+            try? await Task.sleep(for: .milliseconds(100))
+            coordinator.stop()
+            release.yield()
+            await waitUntil { !coordinator.model.isRefreshing }
+            try? await Task.sleep(for: .milliseconds(100))
+            #expect(await counter.count == 1, "stop() 후에는 보류된 복구 재조회가 실행되지 않아야 함")
+        }
+
+        // 3) 온라인 복구 이후 이미 새로 조회한 서비스는 여전히 실패해도 복구 타이머 만료 시 중복 호출하지 않는다.
+        do {
+            let (defaults, suite) = makeDefaults()
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let clock = TestClock(Date(timeIntervalSince1970: 90_000_000))
+            let counter = FetchCounter()
+            let refresher = QuotaRefresher(now: { clock.current }) { services in
+                await counter.hit(services)
+                let batch = await counter.count
+                return services.map { service in
+                    if batch == 1, service != .antigravity {
+                        return QuotaReading(service: service, status: .failed("네트워크 오류"), fetchedAt: clock.current)
+                    }
+                    if batch == 2, service == .codex {
+                        return QuotaReading(service: .codex, status: .failed("HTTP 500"), fetchedAt: clock.current)
+                    }
+                    return QuotaReading(service: service, status: .ok(remainingPercent: 80, resetsAt: nil), fetchedAt: clock.current)
+                }
+            }
+            let coordinator = RefreshCoordinator(
+                refresher: refresher, defaults: defaults, center: NotificationCenter(),
+                networkReconnectDelay: 0.1, monitorNetwork: false
+            )
+            coordinator.now = { clock.current }
+            coordinator.start()
+            defer { coordinator.stop() }
+            await waitUntil { !coordinator.model.isRefreshing }
+
+            // 오프라인 → 온라인 전환 후, 복구 대기 중 Codex·Antigravity 정기 조회 실행(Codex는 500 실패)
+            coordinator.autoRefresher.handleNetworkPathSatisfied(false)
+            coordinator.autoRefresher.handleNetworkPathSatisfied(true)
+            clock.current = clock.current.addingTimeInterval(2 * 60)
+            coordinator.refreshDueServices()
+
+            await waitUntil { coordinator.model.reading(for: .claude)?.status == .ok(remainingPercent: 80, resetsAt: nil) }
+            await waitUntil { !coordinator.model.isRefreshing }
+            try? await Task.sleep(for: .milliseconds(120))
+
+            // Codex는 복구 이후 이미 새로 조회했으므로 제외되고, 아직 조회되지 않은 Claude만 1회 재조회한다.
+            #expect(await counter.batches == [
+                [.codex, .claude, .antigravity],
+                [.codex, .antigravity],
+                [.claude],
+            ])
+        }
+    }
+
+    /// 복구 직후 최초 조회가 아직 끝나지 않은 상태에서 Claude를 껐다 켜면 보충 요청이 최초 조회에 합류할 뿐이므로,
+    /// 최초 묶음 완료 후 실패한 Claude만 정확히 한 번 새로 조회해 정상값을 표시한다.
+    @Test func togglingInFlightServiceRightAfterReconnectStillRetriesFailedService() async {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let counter = FetchCounter()
+        let (initialGate, releaseInitial) = AsyncStream<Void>.makeStream()
+        let refresher = QuotaRefresher(progressiveFetch: { services, onReading in
+            await counter.hit(services)
+            let isFirst = await counter.count == 1
+            if isFirst {
+                let claudeFailed = QuotaReading(service: .claude, status: .failed("네트워크 오류"))
+                await onReading(claudeFailed)
+                for await _ in initialGate { break }
+                return [
+                    QuotaReading(service: .codex, status: .ok(remainingPercent: 80, resetsAt: nil)),
+                    claudeFailed,
+                    QuotaReading(service: .antigravity, status: .ok(remainingPercent: 80, resetsAt: nil)),
+                ]
+            }
+            return services.map { QuotaReading(service: $0, status: .ok(remainingPercent: 86, resetsAt: nil)) }
+        })
+        let coordinator = RefreshCoordinator(
+            refresher: refresher, defaults: defaults, center: NotificationCenter(),
+            networkReconnectDelay: 0.05, monitorNetwork: false
+        )
+        coordinator.start()
+        defer { coordinator.stop() }
+
+        coordinator.autoRefresher.handleNetworkPathSatisfied(false)
+        await waitUntil { coordinator.model.reading(for: .claude) != nil }
+        #expect(coordinator.model.reading(for: .claude)?.status == .failed("네트워크 오류"))
+
+        // 오프라인→온라인 전환 직후 조회 중인 Claude를 껐다 켠다(보충 요청은 최초 조회에 합류).
+        coordinator.autoRefresher.handleNetworkPathSatisfied(true)
+        coordinator.setService(.claude, enabled: false)
+        coordinator.setService(.claude, enabled: true)
+        try? await Task.sleep(for: .milliseconds(100))
+
+        // 최초 묶음이 끝나면 Claude만 정확히 한 번 새로 조회해 정상값으로 회복해야 한다.
+        releaseInitial.yield()
+        await waitUntil { !coordinator.model.isRefreshing }
+        try? await Task.sleep(for: .milliseconds(100))
+
+        #expect(await counter.batches == [
+            [.codex, .claude, .antigravity],
+            [.claude],
+        ])
+        #expect(coordinator.model.reading(for: .claude)?.status == .ok(remainingPercent: 86, resetsAt: nil))
+        #expect(coordinator.model.reading(for: .codex)?.status == .ok(remainingPercent: 80, resetsAt: nil))
+        #expect(coordinator.model.reading(for: .antigravity)?.status == .ok(remainingPercent: 80, resetsAt: nil))
+    }
+
+    /// 복구 직후 단일 요청 안에 기존 진행 중 조회 합류 서비스와 새로 시작한 서비스가 섞여도,
+    /// 실제로 새로 시작한 서비스만 중복 방지 대상에 넣고 합류한 실패 서비스만 복구 재조회한다.
+    /// 계속 꺼 둔 서비스는 복구 시에도 호출하지 않는다.
+    @Test func mixedJoinedAndFreshlyStartedAfterReconnectOnlyRetriesJoinedFailure() async {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let clock = TestClock(Date(timeIntervalSince1970: 97_000_000))
+        let counter = FetchCounter()
+        let (periodicGate, releasePeriodic) = AsyncStream<Void>.makeStream()
+        let refresher = QuotaRefresher(now: { clock.current }) { services in
+            await counter.hit(services)
+            let batch = await counter.count
+            if batch == 1 {
+                return services.map { QuotaReading(service: $0, status: .ok(remainingPercent: 80, resetsAt: nil), fetchedAt: clock.current) }
+            }
+            if batch == 2 {
+                // t=+120초 정기 조회([codex, antigravity]) 진행 중 오프라인 실패로 끝날 예정.
+                for await _ in periodicGate { break }
+                return [
+                    QuotaReading(service: .codex, status: .failed("네트워크 오류"), fetchedAt: clock.current),
+                    QuotaReading(service: .antigravity, status: .ok(remainingPercent: 80, resetsAt: nil), fetchedAt: clock.current),
+                ]
+            }
+            if batch == 3 {
+                // 복구 후 단일 refresh() 요청으로 새로 시작한 Claude 조회는 서버 500 실패(복구 후 이미 시도됨).
+                return services.map { QuotaReading(service: $0, status: .failed("HTTP 500"), fetchedAt: clock.current) }
+            }
+            return services.map { QuotaReading(service: $0, status: .ok(remainingPercent: 87, resetsAt: nil), fetchedAt: clock.current) }
+        }
+        let coordinator = RefreshCoordinator(
+            refresher: refresher, defaults: defaults, center: NotificationCenter(),
+            networkReconnectDelay: 0.05, monitorNetwork: false
+        )
+        coordinator.now = { clock.current }
+        coordinator.start()
+        defer { coordinator.stop() }
+        await waitUntil { !coordinator.model.isRefreshing }
+
+        // t=+120초: Codex·Antigravity 정기 조회(batch 2) 시작, 진행 중 오프라인→온라인 전환.
+        clock.current = clock.current.addingTimeInterval(2 * 60)
+        coordinator.refreshDueServices()
+        await waitUntilAsync { await counter.count == 2 }
+        coordinator.autoRefresher.handleNetworkPathSatisfied(false)
+        coordinator.autoRefresher.handleNetworkPathSatisfied(true)
+
+        // 단일 refresh()로 [codex, claude, antigravity] 혼합 요청:
+        // codex·antigravity는 복구 전 batch 2에 합류하고, claude만 복구 후 batch 3으로 새로 시작한다.
+        coordinator.refresh()
+        await waitUntilAsync { await counter.count == 3 }
+        try? await Task.sleep(for: .milliseconds(80))
+
+        releasePeriodic.yield()
+        await waitUntil { !coordinator.model.isRefreshing }
+        try? await Task.sleep(for: .milliseconds(100))
+
+        // Claude는 복구 후 이미 새 조회(batch 3)를 시도했으므로 제외되고,
+        // 복구 전 조회(batch 2)에서 실패(직전값 유지)한 Codex만 정확히 한 번 새로 조회(batch 4)해 회복한다.
+        #expect(await counter.batches == [
+            [.codex, .claude, .antigravity],
+            [.codex, .antigravity],
+            [.claude],
+            [.codex],
+        ])
+        #expect(coordinator.model.reading(for: .codex)?.status == .ok(remainingPercent: 87, resetsAt: nil))
+        #expect(coordinator.model.staleFailures[.codex] == nil)
+        #expect(coordinator.model.staleFailures[.claude] == "HTTP 500")
+
+        // 계속 꺼 둔 서비스는 복구 시 호출되지 않는다.
+        coordinator.setService(.claude, enabled: false)
+        coordinator.autoRefresher.handleNetworkPathSatisfied(false)
+        coordinator.autoRefresher.handleNetworkPathSatisfied(true)
+        try? await Task.sleep(for: .milliseconds(120))
+        #expect(await counter.batches.count == 4, "계속 꺼 둔 서비스는 복구 시 호출하지 않음")
+    }
+
+    /// 잠자기에서 깨어난 직후 오프라인→온라인 복구가 먼저 실행돼 Codex만 재조회해도,
+    /// 뒤이어 도착하는 잠자기 복귀 예약이 취소되지 않아 1분 이상 지난 Claude·Antigravity를 각 1회 조회한다.
+    @Test func networkReconnectDoesNotCancelWakeRefreshForOtherServices() async {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let clock = TestClock(Date(timeIntervalSince1970: 95_000_000))
+        let center = NotificationCenter()
+        let counter = FetchCounter()
+        let refresher = QuotaRefresher(now: { clock.current }) { services in
+            await counter.hit(services)
+            let batch = await counter.count
+            return services.map { service in
+                if batch == 1, service == .codex {
+                    return QuotaReading(service: .codex, status: .failed("네트워크 오류"), fetchedAt: clock.current)
+                }
+                let pct = batch == 1 ? 80 : 88
+                return QuotaReading(service: service, status: .ok(remainingPercent: pct, resetsAt: nil), fetchedAt: clock.current)
+            }
+        }
+        let coordinator = RefreshCoordinator(
+            refresher: refresher, defaults: defaults, center: center,
+            wakeDelay: 0.25, networkReconnectDelay: 0.05, monitorNetwork: false
+        )
+        coordinator.now = { clock.current }
+        coordinator.start()
+        defer { coordinator.stop() }
+        await waitUntil { !coordinator.model.isRefreshing }
+        #expect(coordinator.model.reading(for: .codex)?.status == .failed("네트워크 오류"))
+
+        // 잠자기 → 75초 경과 후 깨어남 → 직후 오프라인→온라인 전환(복구 50ms < 깨어남 250ms).
+        center.post(name: NSWorkspace.willSleepNotification, object: nil)
+        clock.current = clock.current.addingTimeInterval(75)
+        center.post(name: NSWorkspace.didWakeNotification, object: nil)
+        coordinator.autoRefresher.handleNetworkPathSatisfied(false)
+        coordinator.autoRefresher.handleNetworkPathSatisfied(true)
+
+        await waitUntilAsync { await counter.count == 3 }
+        await waitUntil { !coordinator.model.isRefreshing }
+        try? await Task.sleep(for: .milliseconds(100))
+
+        #expect(await counter.batches == [
+            [.codex, .claude, .antigravity],
+            [.codex],
+            [.claude, .antigravity],
+        ])
+        #expect(coordinator.model.reading(for: .codex)?.status == .ok(remainingPercent: 88, resetsAt: nil))
+        #expect(coordinator.model.reading(for: .claude)?.status == .ok(remainingPercent: 88, resetsAt: nil))
+        #expect(coordinator.model.reading(for: .antigravity)?.status == .ok(remainingPercent: 88, resetsAt: nil))
+    }
+
+    /// Codex 복구 조회가 잠자기 복귀 시점까지 끝나지 않고 진행 중이어도,
+    /// 깨어남 조회는 진행 중인 Codex를 중복 호출하지 않고 Claude·Antigravity만 정확히 한 번 조회한다.
+    @Test func wakeRefreshDuringInFlightReconnectSkipsInFlightServiceWithoutDroppingOthers() async {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let clock = TestClock(Date(timeIntervalSince1970: 96_000_000))
+        let center = NotificationCenter()
+        let counter = FetchCounter()
+        let (codexGate, releaseCodex) = AsyncStream<Void>.makeStream()
+        let refresher = QuotaRefresher(now: { clock.current }) { services in
+            await counter.hit(services)
+            let batch = await counter.count
+            if batch == 2 {
+                for await _ in codexGate { break }
+            }
+            return services.map { service in
+                if batch == 1, service == .codex {
+                    return QuotaReading(service: .codex, status: .failed("네트워크 오류"), fetchedAt: clock.current)
+                }
+                let pct = batch == 1 ? 80 : 90
+                return QuotaReading(service: service, status: .ok(remainingPercent: pct, resetsAt: nil), fetchedAt: clock.current)
+            }
+        }
+        let coordinator = RefreshCoordinator(
+            refresher: refresher, defaults: defaults, center: center,
+            wakeDelay: 0.2, networkReconnectDelay: 0.04, monitorNetwork: false
+        )
+        coordinator.now = { clock.current }
+        coordinator.start()
+        defer { coordinator.stop() }
+        await waitUntil { !coordinator.model.isRefreshing }
+
+        center.post(name: NSWorkspace.willSleepNotification, object: nil)
+        clock.current = clock.current.addingTimeInterval(75)
+        center.post(name: NSWorkspace.didWakeNotification, object: nil)
+        coordinator.autoRefresher.handleNetworkPathSatisfied(false)
+        coordinator.autoRefresher.handleNetworkPathSatisfied(true)
+
+        // Codex 복구 조회(batch 2)가 시작돼 아직 진행 중일 때 깨어남 타이머가 만료된다.
+        await waitUntilAsync { await counter.count == 2 }
+        await waitUntilAsync { await counter.count == 3 }
+        releaseCodex.yield()
+        await waitUntil { !coordinator.model.isRefreshing }
+        try? await Task.sleep(for: .milliseconds(100))
+
+        #expect(await counter.batches == [
+            [.codex, .claude, .antigravity],
+            [.codex],
+            [.claude, .antigravity],
+        ])
+        #expect(coordinator.model.reading(for: .codex)?.status == .ok(remainingPercent: 90, resetsAt: nil))
+        #expect(coordinator.model.reading(for: .claude)?.status == .ok(remainingPercent: 90, resetsAt: nil))
+        #expect(coordinator.model.reading(for: .antigravity)?.status == .ok(remainingPercent: 90, resetsAt: nil))
     }
 }
 
