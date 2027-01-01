@@ -21,8 +21,11 @@ A tiny macOS menu bar app that shows how much of your **5-hour usage window** is
 - Switch between **Standard** (horizontal logos + `%`) and **Mini** (clean color-coded dots stacked in 1–3 rows, automatically scaling to fit the number of enabled agents in ~24pt width) right from **Menu Bar** in the popover — ideal for MacBooks with a notch.
 - Click it to see how long until each window resets. If a sign-in has expired, **Sign In Again**
   runs that CLI's own login command in the background so the sign-in page opens directly in your
-  browser, then refreshes that service automatically once login finishes (falling back to Terminal
-  only if the CLI cannot open a browser).
+  browser, then refreshes that service automatically once login finishes. If the CLI exits quickly
+  with an error, QuotaMini falls back to Terminal automatically; while waiting, the popover offers
+  **Open in Terminal** and **Cancel**, and if browser sign-in does not finish, it offers **Sign In
+  Again** and **Open in Terminal**. Logins completed in Terminal are picked up on the next
+  scheduled or manual refresh.
 - Switch between **Left** and **Used** in the popover to show the remaining or used percentage in
   both the popover and the menu bar. The default is **Left**.
 - The popover also has **Agents to Show** toggles, per-service **Auto Refresh** intervals
@@ -69,8 +72,8 @@ to sign in again.
 
 | Service | Sign-in data (read only) | Request |
 |---|---|---|
-| Codex | `~/.codex/auth.json` (`CODEX_HOME` if set) | `GET https://chatgpt.com/backend-api/wham/usage` |
-| Claude | Keychain item `Claude Code-credentials`, else `~/.claude/.credentials.json` | `GET https://api.anthropic.com/api/oauth/usage` |
+| Codex | `~/.codex/auth.json` (`CODEX_HOME` if set; file credential storage) | `GET https://chatgpt.com/backend-api/wham/usage` |
+| Claude | Default Keychain item `Claude Code-credentials`, else `~/.claude/.credentials.json` (custom `CLAUDE_CONFIG_DIR` is not used) | `GET https://api.anthropic.com/api/oauth/usage` |
 | Antigravity | handled by `agy` itself | runs `agy usage --json` (Gemini 5-hour window) |
 
 - QuotaMini itself contacts only the two endpoints above, using an ephemeral session (no cookies

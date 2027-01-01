@@ -68,12 +68,55 @@ import QuotaCore
         NSWorkspace.shared.urlForApplication(withBundleIdentifier: terminalBundleID)
     }
 
-    /// 백그라운드에서 CLI 로그인을 시작한다. 브라우저 로그인을 끝내 CLI가 종료 코드 0으로 끝나면 `onCompleted(true)`를 부른다.
-    /// 시작에 실패하면 터미널 폴백을 시도한다. 실행 파일 자체를 못 찾으면 거짓을 돌려준다.
+    /// 백그라운드 CLI 로그인 시작 결과.
+    enum StartResult: Equatable, Sendable {
+        /// 백그라운드 프로세스 시작됨(종료 시 `onCompleted` 호출).
+        case started
+        /// 프로세스 실행 실패 직후 터미널 폴백 열기에 성공함.
+        case fellBackToTerminal
+        /// 해당 CLI 실행 파일을 찾지 못함.
+        case cliNotFound
+        /// 실행 파일은 있으나 백그라운드 실행과 터미널 폴백 모두 실패함.
+        case launchFailed
+
+        /// 브라우저나 터미널이 열리는 정상 진행일 때만 팝오버를 닫고, 즉시 실패 안내는 열린 채 보여 준다.
+        var closesPopover: Bool {
+            switch self {
+            case .started, .fellBackToTerminal: true
+            case .cliNotFound, .launchFailed: false
+            }
+        }
+    }
+
+    /// 터미널 폴백 전환 결과.
+    enum TerminalOpenResult: Equatable, Sendable {
+        case opened
+        case cliNotFound
+        case failed
+
+        /// 터미널 열기에 성공했을 때만 팝오버를 닫는다.
+        var closesPopover: Bool {
+            switch self {
+            case .opened: true
+            case .cliNotFound, .failed: false
+            }
+        }
+    }
+
+    /// 백그라운드 CLI 로그인 종료 결과.
+    enum Completion: Equatable, Sendable {
+        case succeeded
+        case fellBackToTerminal
+        case failed
+        case timedOut
+    }
+
+    /// 백그라운드에서 CLI 로그인을 시작한다. 브라우저 로그인을 끝내 CLI가 종료 코드 0으로 끝나면 `.succeeded`를 전달한다.
+    /// 시작(`process.run`)에 실패하면 터미널 폴백을 시도한다. 실행 파일 자체를 못 찾으면 `.cliNotFound`를 돌려준다.
     @discardableResult
-    func start(_ service: Service, onCompleted: @escaping @MainActor (Bool) -> Void = { _ in }) -> Bool {
-        guard let executable = locate(service) else { return false }
+    func start(_ service: Service, onCompleted: @escaping @MainActor (Completion) -> Void = { _ in }) -> StartResult {
         cancel(service)
+        guard let executable = locate(service) else { return .cliNotFound }
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
@@ -104,7 +147,7 @@ import QuotaCore
             process.terminationHandler = nil
             try? stdinPipe.fileHandleForWriting.close()
             bag.sessions.removeValue(forKey: service)
-            return terminalFallback(service)
+            return terminalFallback(service) ? .fellBackToTerminal : .launchFailed
         }
 
         let limit = timeout
@@ -113,7 +156,15 @@ import QuotaCore
             guard !Task.isCancelled else { return }
             self?.handleTimeout(service: service, sessionID: sessionID, onCompleted: onCompleted)
         }
-        return true
+        return .started
+    }
+
+    /// 진행 중인 백그라운드 로그인을 취소하고 터미널 폴백으로 전환한다.
+    @discardableResult
+    func switchToTerminal(_ service: Service) -> TerminalOpenResult {
+        cancel(service)
+        guard locate(service) != nil else { return .cliNotFound }
+        return terminalFallback(service) ? .opened : .failed
     }
 
     func cancel(_ service: Service) {
@@ -133,7 +184,7 @@ import QuotaCore
         service: Service,
         sessionID: UUID,
         exitCode: Int32,
-        onCompleted: @escaping @MainActor (Bool) -> Void
+        onCompleted: @escaping @MainActor (Completion) -> Void
     ) {
         guard let session = bag.sessions[service], session.id == sessionID else { return }
         bag.sessions.removeValue(forKey: service)
@@ -143,25 +194,27 @@ import QuotaCore
 
         guard !session.cancelled else { return }
         if exitCode == 0 {
-            onCompleted(true)
+            onCompleted(.succeeded)
             return
         }
         let elapsed = now().timeIntervalSince(session.startedAt)
         if elapsed >= 0 && elapsed <= quickFailureThreshold {
-            _ = terminalFallback(service)
+            let opened = terminalFallback(service)
+            onCompleted(opened ? .fellBackToTerminal : .failed)
+            return
         }
-        onCompleted(false)
+        onCompleted(.failed)
     }
 
     private func handleTimeout(
         service: Service,
         sessionID: UUID,
-        onCompleted: @escaping @MainActor (Bool) -> Void
+        onCompleted: @escaping @MainActor (Completion) -> Void
     ) {
         guard let session = bag.sessions[service], session.id == sessionID else { return }
         bag.sessions.removeValue(forKey: service)
         terminate(session)
-        onCompleted(false)
+        onCompleted(.timedOut)
     }
 
     private func terminate(_ session: Session) {

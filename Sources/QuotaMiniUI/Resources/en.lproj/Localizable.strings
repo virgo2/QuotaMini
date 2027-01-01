@@ -15,6 +15,11 @@
 "popover.refreshing" = "Refreshing…";
 "popover.quit" = "Quit";
 "popover.sign_in_again" = "Sign In Again";
+"popover.signing_in_browser" = "Waiting for browser sign-in…";
+"popover.login_failed_note" = "Browser sign-in did not finish";
+"popover.login_cli_not_found" = "CLI not found";
+"popover.open_in_terminal" = "Open in Terminal";
+"popover.cancel" = "Cancel";
 "popover.status.needs_login" = "Sign-in required · %@";
 "popover.status.failed" = "Failed · %@";
 "popover.status.stale_recent" = "%@ · last reading";

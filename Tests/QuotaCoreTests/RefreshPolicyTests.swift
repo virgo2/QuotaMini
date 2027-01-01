@@ -133,6 +133,9 @@ import Testing
             "SSH_CLIENT": "1.2.3.4 5555 22",
             "SSH_TTY": "/dev/ttys001",
             "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "true",
+            "AGY_ACP_FORCE_FILE_STORAGE": "true",
+            "CLAUDE_CONFIG_DIR": "/tmp/custom-claude",
+            "CODEX_HOME": "/tmp/custom-codex",
             "BROWSER": "/fake/browser",
             "HOME": "/tmp/example-home",
             "PATH": "/custom/bin",
@@ -142,6 +145,9 @@ import Testing
         #expect(clean["SSH_CLIENT"] == nil)
         #expect(clean["SSH_TTY"] == nil)
         #expect(clean["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == nil)
+        #expect(clean["AGY_ACP_FORCE_FILE_STORAGE"] == nil)
+        #expect(clean["CLAUDE_CONFIG_DIR"] == nil, "ClaudeSource 기본 저장소와 일치해야 함")
+        #expect(clean["CODEX_HOME"] == "/tmp/custom-codex", "CodexSource와 동일 저장소 유지")
         #expect(clean["BROWSER"] == nil)
         #expect(clean["HOME"] == "/tmp/example-home")
         let pathParts = (clean["PATH"] ?? "").split(separator: ":").map(String.init)
@@ -171,5 +177,40 @@ import Testing
             #expect(out.components(separatedBy: "ARGS:").count == 2, "명령은 한 번만 실행")
             #expect(out.contains(CoreL10n.format("login.script.start", service.displayName)))
         }
+    }
+
+    /// F4 회귀: 터미널 셸 환경에 다른 `CODEX_HOME`·`CLAUDE_CONFIG_DIR`이 있어도
+    /// 스크립트가 앱 환경의 `CODEX_HOME`으로 고정(미설정이면 unset)하고 `CLAUDE_CONFIG_DIR`은 지운다.
+    @Test func scriptPinsCodexHomeToAppEnvironment() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("QuotaMini-codexhome-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fake = dir.appendingPathComponent("fake-cli")
+        try Data("#!/bin/sh\nprintf 'CODEX_HOME=%s|CLAUDE_CONFIG_DIR=%s\\n' \"${CODEX_HOME-unset}\" \"${CLAUDE_CONFIG_DIR-unset}\"\n".utf8).write(to: fake)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fake.path)
+
+        let terminalEnv = [
+            "CODEX_HOME": "/tmp/terminal-only-codex",
+            "CLAUDE_CONFIG_DIR": "/tmp/terminal-only-claude",
+        ]
+
+        // 1) 앱에 CODEX_HOME이 없으면 터미널의 CODEX_HOME을 unset한다.
+        let unsetScript = dir.appendingPathComponent("unset.command")
+        try Data(LoginCommand.script(for: .codex, executable: fake.path, codexHome: nil).utf8).write(to: unsetScript)
+        let r1 = try await Shell.run("/bin/zsh", ["-f", unsetScript.path], environment: terminalEnv, timeout: 10)
+        let out1 = String(decoding: r1.stdout, as: UTF8.self)
+        #expect(r1.exitCode == 0)
+        #expect(out1.contains("CODEX_HOME=unset|CLAUDE_CONFIG_DIR=unset"))
+
+        // 2) 앱에 CODEX_HOME이 있으면 공백·작은따옴표가 들어 있어도 그대로 export한다.
+        let customHome = "/tmp/app's codex home"
+        let exportScript = dir.appendingPathComponent("export.command")
+        try Data(LoginCommand.script(for: .codex, executable: fake.path, codexHome: customHome).utf8).write(to: exportScript)
+        let r2 = try await Shell.run("/bin/zsh", ["-f", exportScript.path], environment: terminalEnv, timeout: 10)
+        let out2 = String(decoding: r2.stdout, as: UTF8.self)
+        #expect(r2.exitCode == 0)
+        #expect(out2.contains("CODEX_HOME=\(customHome)|CLAUDE_CONFIG_DIR=unset"))
     }
 }

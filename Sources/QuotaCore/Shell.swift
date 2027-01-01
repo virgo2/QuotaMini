@@ -24,6 +24,7 @@ enum Shell {
         _ executable: String,
         _ arguments: [String],
         environment: [String: String] = [:],
+        unsetEnvironment: Set<String> = [],
         currentDirectory: URL? = nil,
         timeout: TimeInterval = 30,
         maxOutput: Int = 1 << 20,
@@ -34,6 +35,7 @@ enum Shell {
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
         var env = ProcessInfo.processInfo.environment
+        for key in unsetEnvironment { env.removeValue(forKey: key) }
         for (k, v) in environment { env[k] = v }
         process.environment = env
         if let currentDirectory { process.currentDirectoryURL = currentDirectory }

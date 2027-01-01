@@ -110,6 +110,12 @@ public enum AntigravitySource {
         return QuotaReading(service: .antigravity, status: status)
     }
 
+    /// IDE·에이전트 셸에서 물려받아 agy가 키체인 대신 빈 파일 저장소를 보게 만드는 환경 변수 목록.
+    static let unwantedEnvironmentVariables: Set<String> = [
+        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+        "AGY_ACP_FORCE_FILE_STORAGE",
+    ]
+
     /// `agy usage --json`을 한 번 실행해 판정한다.
     static func runUsage(executable agy: String) async -> QuotaStatus {
         let tmp = FileManager.default.temporaryDirectory
@@ -124,7 +130,9 @@ public enum AntigravitySource {
             let r = try await Shell.run(
                 agy, ["usage", "--json"],
                 // 자동 업데이트를 막고, 로그아웃 상태에서 브라우저가 멋대로 열리지 않게 한다.
+                // 또한 에이전트/IDE 셸에서 물려받은 파일 토큰 저장 강제 변수를 지워 키체인 로그인을 항상 정상 인식한다.
                 environment: ["AGY_CLI_DISABLE_AUTO_UPDATE": "true", "BROWSER": "/usr/bin/false"],
+                unsetEnvironment: unwantedEnvironmentVariables,
                 currentDirectory: tmp, timeout: 90, maxStderr: 4096)
             return interpret(exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr)
         } catch Shell.Failure.timedOut {

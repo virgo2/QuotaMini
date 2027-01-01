@@ -15,6 +15,11 @@
 "popover.refreshing" = "새로고침 중…";
 "popover.quit" = "종료";
 "popover.sign_in_again" = "다시 로그인";
+"popover.signing_in_browser" = "브라우저에서 로그인 중…";
+"popover.login_failed_note" = "브라우저 로그인을 완료하지 못했습니다";
+"popover.login_cli_not_found" = "CLI를 찾지 못했습니다";
+"popover.open_in_terminal" = "터미널에서 열기";
+"popover.cancel" = "취소";
 "popover.status.needs_login" = "재승인 필요 · %@";
 "popover.status.failed" = "조회 실패 · %@";
 "popover.status.stale_recent" = "%@ · 직전 값";

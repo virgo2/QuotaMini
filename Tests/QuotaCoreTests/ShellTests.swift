@@ -154,4 +154,38 @@ import Testing
         #expect(String(decoding: r.stderr, as: UTF8.self) == "early\n")
         #expect(Date().timeIntervalSince(start) < 0.9, "유예(1초)까지 기다리면 안 됨")
     }
+
+    @Test func unsetEnvironmentRemovesInheritedVariables() async throws {
+        // 현재 프로세스에 존재하는 환경 변수(예: PATH)를 제거하면 자식 프로세스에서 비어 있어야 한다.
+        let r = try await Shell.run(
+            "/bin/sh", ["-c", "printf '%s|%s' \"${HOME-unset}\" \"${QUOTAMINI_KEEP-unset}\""],
+            environment: ["QUOTAMINI_KEEP": "yes"],
+            unsetEnvironment: ["HOME"],
+            timeout: 5
+        )
+        #expect(r.exitCode == 0)
+        #expect(String(decoding: r.stdout, as: UTF8.self) == "unset|yes")
+    }
+
+    /// agy 조회 시 에이전트·IDE 셸의 파일 토큰 강제 변수가 자식 프로세스에 전달되지 않아야 한다.
+    @Test func antigravityRunUsageStripsFileTokenStorageVariables() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("QuotaMini-agy-env-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fakeAgy = dir.appendingPathComponent("fake-agy")
+        let script = """
+        #!/bin/sh
+        if [ -n "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-}" ] || [ -n "${AGY_ACP_FORCE_FILE_STORAGE:-}" ]; then
+          echo "Please sign in" >&2
+          exit 1
+        fi
+        printf '{"status":"SUCCESS","groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.78}]}]}'
+        """
+        try Data(script.utf8).write(to: fakeAgy)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeAgy.path)
+
+        let status = await AntigravitySource.runUsage(executable: fakeAgy.path)
+        #expect(status == .ok(remainingPercent: 78, resetsAt: nil))
+    }
 }

@@ -18,6 +18,14 @@ import SwiftUI
     public var intervalMinutesByService: [Service: Int] = RefreshPolicy.defaultIntervals
     /// 일시 오류로 직전 정상 값을 유지 중인 서비스의 오류 사유.
     public var staleFailures: [Service: String] = [:]
+    /// 서비스별 브라우저 로그인 진행·오류 상태(평상시에는 딕셔너리에 넣지 않는다).
+    public enum LoginState: Equatable, Sendable {
+        case signingIn
+        case failed
+        case cliNotFound
+    }
+    /// 서비스별 브라우저 로그인 진행·실패·CLI 미설치 상태.
+    public var loginStates: [Service: LoginState] = [:]
     /// `로그인 시 자동 실행` 줄의 표시(팝오버를 열 때마다 다시 읽음).
     var launchAtLogin = LaunchAtLoginPresentation.hidden
     public init() {}
@@ -39,6 +47,8 @@ struct PopoverView: View {
     let onQuit: () -> Void
     var onSetInterval: (Service, Int) -> Void = { _, _ in }
     var onLogin: (Service) -> Void = { _ in }
+    var onCancelLogin: (Service) -> Void = { _ in }
+    var onOpenLoginInTerminal: (Service) -> Void = { _ in }
     var onSetUsageDisplay: (UsageDisplay) -> Void = { _ in }
     var onSetMenuBarStyle: (MenuBarStyle) -> Void = { _ in }
     var onSetServiceEnabled: (Service, Bool) -> Void = { _, _ in }
@@ -127,9 +137,19 @@ struct PopoverView: View {
         }
     }
 
+    static func showsLoginControls(status: QuotaStatus?, loginState: QuotaModel.LoginState?) -> Bool {
+        switch status {
+        case .ok: false
+        case .needsLogin: true
+        case .failed, nil: loginState != nil
+        }
+    }
+
     private func row(_ service: Service, now: Date) -> some View {
         let reading = model.reading(for: service)
         let status = reading?.status
+        let loginState = model.loginStates[service]
+        let showsLoginControls = Self.showsLoginControls(status: status, loginState: loginState)
         return HStack(alignment: .firstTextBaseline, spacing: 8) {
             icon(service)
             VStack(alignment: .leading, spacing: 2) {
@@ -143,13 +163,61 @@ struct PopoverView: View {
                 Text(detail(for: service, reading: reading, now: now))
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                if case .needsLogin = status {
-                    // 로그인 정보는 앱이 만지지 않는다. 그 CLI의 로그인 명령을 터미널에서 연다.
+                if showsLoginControls {
+                    // 로그인 정보는 앱이 만지지 않는다. 브라우저 직접 로그인을 기본으로 쓰고,
+                    // 진행 중·실패·CLI 미설치 상태는 일시 조회 실패(-)로 바뀌어도 취소·복구 수단을 유지한다.
+                    loginControls(for: service, state: loginState)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func loginControls(for service: Service, state: QuotaModel.LoginState?) -> some View {
+        switch state {
+        case .signingIn:
+            VStack(alignment: .leading, spacing: 4) {
+                Text(UIL10n.string("popover.signing_in_browser"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 6) {
+                    Button(UIL10n.string("popover.open_in_terminal")) { onOpenLoginInTerminal(service) }
+                        .controlSize(.small)
+                        .accessibilityIdentifier("login-terminal-\(service.rawValue)")
+                    Button(UIL10n.string("popover.cancel")) { onCancelLogin(service) }
+                        .controlSize(.small)
+                        .accessibilityIdentifier("login-cancel-\(service.rawValue)")
+                }
+            }
+        case .failed:
+            VStack(alignment: .leading, spacing: 4) {
+                Text(UIL10n.string("popover.login_failed_note"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 6) {
                     Button(UIL10n.string("popover.sign_in_again")) { onLogin(service) }
                         .controlSize(.small)
                         .accessibilityIdentifier("login-\(service.rawValue)")
+                    Button(UIL10n.string("popover.open_in_terminal")) { onOpenLoginInTerminal(service) }
+                        .controlSize(.small)
+                        .accessibilityIdentifier("login-terminal-\(service.rawValue)")
                 }
             }
+        case .cliNotFound:
+            VStack(alignment: .leading, spacing: 4) {
+                Text(UIL10n.string("popover.login_cli_not_found"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button(UIL10n.string("popover.sign_in_again")) { onLogin(service) }
+                    .controlSize(.small)
+                    .accessibilityIdentifier("login-\(service.rawValue)")
+            }
+        case nil:
+            Button(UIL10n.string("popover.sign_in_again")) { onLogin(service) }
+                .controlSize(.small)
+                .accessibilityIdentifier("login-\(service.rawValue)")
         }
     }
 

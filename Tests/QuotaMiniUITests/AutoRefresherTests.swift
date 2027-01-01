@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import QuotaCore
+import SwiftUI
 import Testing
 @testable import QuotaMiniUI
 
@@ -1705,17 +1706,652 @@ import Testing
         #expect(coordinator.model.reading(for: .claude)?.status == .ok(remainingPercent: 90, resetsAt: nil))
         #expect(coordinator.model.reading(for: .antigravity)?.status == .ok(remainingPercent: 90, resetsAt: nil))
     }
+
+    /// 로그인 전 조회가 진행 중일 때 브라우저 로그인 완료(`refreshService`)가 도착하면,
+    /// 로그인 전 조회에 합류해 `?`로 굳어지지 않고 종료 직후 새 조회를 1회 더 실행해 최신 %로 회복한다.
+    @Test func postLoginRefreshDuringInFlightPreLoginFetchRetriesAfterCompletion() async {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["antigravity"], forKey: ServicePreferences.defaultsKey)
+
+        let counter = FetchCounter()
+        let refresher = QuotaRefresher { services in
+            await counter.hit(services)
+            let call = await counter.count
+            if call == 1 {
+                try? await Task.sleep(for: .milliseconds(120))
+                return [QuotaReading(service: .antigravity, status: .needsLogin("agy login required"))]
+            }
+            return [QuotaReading(service: .antigravity, status: .ok(remainingPercent: 78, resetsAt: nil))]
+        }
+        let coordinator = RefreshCoordinator(refresher: refresher, defaults: defaults, center: NotificationCenter())
+        defer { coordinator.stop() }
+
+        coordinator.refresh()
+        try? await Task.sleep(for: .milliseconds(30))
+        // 로그인 전 조회가 아직 진행 중인 상태에서 로그인 완료 알림이 도착.
+        coordinator.refreshService(.antigravity)
+
+        await waitUntil {
+            if case .ok(remainingPercent: 78, resetsAt: nil) = coordinator.model.reading(for: .antigravity)?.status {
+                return !coordinator.model.isRefreshing
+            }
+            return false
+        }
+        #expect(await counter.batches == [[.antigravity], [.antigravity]])
+        #expect(coordinator.model.reading(for: .antigravity)?.status == .ok(remainingPercent: 78, resetsAt: nil))
+    }
+
+    /// M1 회귀: 느린 최초 묶음 중 로그인 완료 → 서비스 끄기 → 다시 켜기 순서로 진행해도
+    /// 기존 묶음에 합류해 `?`로 굳어지지 않고 종료 후 로그인 이후 새 조회를 1회 실행한다.
+    /// 계속 숨겨 둔 경우에는 추가 조회를 하지 않는다.
+    @Test func postLoginRefreshSurvivesToggleOffAndOnDuringSlowBatchAndSkipsWhileHidden() async {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["codex", "claude"], forKey: ServicePreferences.defaultsKey)
+
+        let counter = FetchCounter()
+        let (initialGate, releaseInitial) = AsyncStream<Void>.makeStream()
+        let refresher = QuotaRefresher(progressiveFetch: { services, onReading in
+            await counter.hit(services)
+            let isFirst = await counter.count == 1
+            if isFirst {
+                let claudeNeedsLogin = QuotaReading(service: .claude, status: .needsLogin("HTTP 401"))
+                await onReading(claudeNeedsLogin)
+                for await _ in initialGate { break }
+                return [
+                    QuotaReading(service: .codex, status: .ok(remainingPercent: 100, resetsAt: nil)),
+                    claudeNeedsLogin,
+                ]
+            }
+            return services.map { QuotaReading(service: $0, status: .ok(remainingPercent: 82, resetsAt: nil)) }
+        })
+        let coordinator = RefreshCoordinator(refresher: refresher, defaults: defaults, center: NotificationCenter())
+        defer { coordinator.stop() }
+
+        coordinator.refresh()
+        await waitUntil { coordinator.model.reading(for: .claude)?.status == .needsLogin("HTTP 401") }
+        // 최초 묶음(Codex)이 아직 진행 중인 상태에서 Claude 로그인 완료 → 끄기 → 다시 켜기(보충 요청은 최초 묶음에 합류)
+        coordinator.refreshService(.claude)
+        coordinator.setService(.claude, enabled: false)
+        coordinator.setService(.claude, enabled: true)
+        releaseInitial.finish()
+
+        await waitUntil {
+            coordinator.model.reading(for: .claude)?.status == .ok(remainingPercent: 82, resetsAt: nil)
+                && !coordinator.model.isRefreshing
+        }
+        #expect(await counter.batches == [[.codex, .claude], [.claude]])
+        #expect(coordinator.model.reading(for: .claude)?.status == .ok(remainingPercent: 82, resetsAt: nil))
+
+        // 숨겨 둔 상태의 서비스는 로그인 완료가 와도 추가 조회하지 않는다.
+        let callsBeforeHidden = await counter.count
+        coordinator.setService(.claude, enabled: false)
+        coordinator.refreshService(.claude)
+        try? await Task.sleep(for: .milliseconds(80))
+        #expect(await counter.count == callsBeforeHidden)
+    }
+
+    /// L1 회귀: 직전 조회가 HTTP 429로 백오프에 들어갔을 때 로그인 완료 자동 재조회가 만료 전 중복 호출하지 않고 만료 후 1회만 조회한다.
+    @Test func postLoginRefreshRespectsRateLimitBackoffUntilExpiry() async {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["claude"], forKey: ServicePreferences.defaultsKey)
+
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let t1 = t0.addingTimeInterval(5 * 60 + 5)
+        let clock = TestClock(t0)
+        let counter = FetchCounter()
+        let refresher = QuotaRefresher(
+            now: { clock.current },
+            fetch: { services in
+                await counter.hit(services)
+                let n = await counter.count
+                if n == 1 {
+                    return [QuotaReading(service: .claude, status: .failed("HTTP 429"), fetchedAt: t0, isRateLimited: true)]
+                }
+                return [QuotaReading(service: .claude, status: .ok(remainingPercent: 85, resetsAt: nil), fetchedAt: t1)]
+            }
+        )
+        let coordinator = RefreshCoordinator(refresher: refresher, defaults: defaults, center: NotificationCenter())
+        coordinator.now = { clock.current }
+        defer { coordinator.stop() }
+
+        coordinator.refresh()
+        await waitUntil { !coordinator.model.isRefreshing }
+        #expect(coordinator.isBackedOff(.claude, at: clock.current))
+
+        // 백오프 중 로그인 완료가 도착해도 만료 전 자동 호출 0회
+        coordinator.refreshService(.claude)
+        try? await Task.sleep(for: .milliseconds(60))
+        #expect(await counter.count == 1)
+
+        // 5분 백오프 만료 후 정기 조회에서 1회 정상 회복
+        clock.current = t1
+        coordinator.refreshDueServices()
+        await waitUntil { !coordinator.model.isRefreshing }
+        #expect(await counter.count == 2)
+        #expect(coordinator.model.reading(for: .claude)?.status == .ok(remainingPercent: 85, resetsAt: nil))
+    }
+
+    /// F5(L1 종료 경로) 회귀: 진행 중이던 조회가 HTTP 429로 끝날 때 로그인 완료 대기가 있었어도
+    /// 즉시 재요청하지 않고, 만료 전 다른 서비스(Codex) 정기 조회가 끼어도 호출하지 않으며, 백오프 만료 후 1회 회복한다.
+    @Test func postLoginRefreshDuringInFlight429WaitsUntilBackoffExpiry() async {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["codex", "claude"], forKey: ServicePreferences.defaultsKey)
+
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = TestClock(t0)
+        let counter = FetchCounter()
+        let (gate, open) = AsyncStream<Void>.makeStream()
+        let refresher = QuotaRefresher(
+            now: { clock.current },
+            fetch: { services in
+                await counter.hit(services)
+                let n = await counter.count
+                if n == 1 {
+                    for await _ in gate { break }
+                    return services.map {
+                        $0 == .claude
+                            ? QuotaReading(service: .claude, status: .failed("HTTP 429"), fetchedAt: clock.current, isRateLimited: true)
+                            : QuotaReading(service: $0, status: .ok(remainingPercent: 50, resetsAt: nil), fetchedAt: clock.current)
+                    }
+                }
+                return services.map {
+                    QuotaReading(service: $0, status: .ok(remainingPercent: 82, resetsAt: nil), fetchedAt: clock.current)
+                }
+            }
+        )
+        let coordinator = RefreshCoordinator(refresher: refresher, defaults: defaults, center: NotificationCenter())
+        coordinator.now = { clock.current }
+        defer { coordinator.stop() }
+
+        coordinator.refresh()
+        try? await Task.sleep(for: .milliseconds(40))
+        coordinator.refreshService(.claude)
+        open.finish()
+        await waitUntil { !coordinator.model.isRefreshing }
+        try? await Task.sleep(for: .milliseconds(80))
+        #expect(await counter.batches == [[.codex, .claude]], "429 직후 자동 재요청 0회")
+        #expect(coordinator.consecutiveRateLimits[.claude] == 1)
+
+        // 만료 전 다른 서비스(Codex 2분 주기)만 조회돼도 Claude 대기분이 풀리지 않아야 한다.
+        clock.current = t0.addingTimeInterval(130)
+        coordinator.refreshDueServices()
+        await waitUntil { !coordinator.model.isRefreshing }
+        try? await Task.sleep(for: .milliseconds(60))
+        #expect(await counter.batches == [[.codex, .claude], [.codex]])
+
+        // 5분 백오프 만료 후 정기 조회 시 Claude가 1회 정상 회복한다.
+        clock.current = t0.addingTimeInterval(305)
+        coordinator.refreshDueServices()
+        await waitUntil { !coordinator.model.isRefreshing }
+        try? await Task.sleep(for: .milliseconds(80))
+        #expect(await counter.batches.flatMap { $0 }.filter { $0 == .claude }.count == 2)
+        #expect(coordinator.model.reading(for: .claude)?.status == .ok(remainingPercent: 82, resetsAt: nil))
+    }
+
+    /// M1 순열 회귀: 묶음 진행 중 로그인 완료 → 숨김 → 묶음 끝(추가 0회) → 나중에 켬(1회).
+    @Test func postLoginRefreshHiddenWhileBatchFinishesThenShownOnce() async {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["codex", "claude"], forKey: ServicePreferences.defaultsKey)
+
+        let counter = FetchCounter()
+        let (gate, open) = AsyncStream<Void>.makeStream()
+        let refresher = QuotaRefresher { services in
+            await counter.hit(services)
+            if await counter.count == 1 {
+                for await _ in gate { break }
+                return [
+                    QuotaReading(service: .codex, status: .ok(remainingPercent: 50, resetsAt: nil)),
+                    QuotaReading(service: .claude, status: .needsLogin("401")),
+                ]
+            }
+            return services.map { QuotaReading(service: $0, status: .ok(remainingPercent: 82, resetsAt: nil)) }
+        }
+        let coordinator = RefreshCoordinator(refresher: refresher, defaults: defaults, center: NotificationCenter())
+        defer { coordinator.stop() }
+
+        coordinator.refresh()
+        try? await Task.sleep(for: .milliseconds(40))
+        coordinator.refreshService(.claude)
+        coordinator.setService(.claude, enabled: false)
+        open.finish()
+        await waitUntil { !coordinator.model.isRefreshing }
+        try? await Task.sleep(for: .milliseconds(80))
+        #expect(await counter.batches == [[.codex, .claude]])
+
+        coordinator.setService(.claude, enabled: true)
+        await waitUntil {
+            coordinator.model.reading(for: .claude)?.status == .ok(remainingPercent: 82, resetsAt: nil)
+                && !coordinator.model.isRefreshing
+        }
+        try? await Task.sleep(for: .milliseconds(80))
+        #expect(await counter.batches == [[.codex, .claude], [.claude]])
+    }
+
+    /// M1 순열 회귀: 이미 숨긴 뒤 로그인 완료 → 묶음 중 다시 켬(합류) → 묶음 끝난 뒤 1회.
+    @Test func postLoginRefreshCompletionArrivesAfterHideThenShownDuringBatch() async {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["codex", "claude"], forKey: ServicePreferences.defaultsKey)
+
+        let counter = FetchCounter()
+        let (gate, open) = AsyncStream<Void>.makeStream()
+        let refresher = QuotaRefresher { services in
+            await counter.hit(services)
+            if await counter.count == 1 {
+                for await _ in gate { break }
+                return services.map { QuotaReading(service: $0, status: .needsLogin("401")) }
+            }
+            return services.map { QuotaReading(service: $0, status: .ok(remainingPercent: 82, resetsAt: nil)) }
+        }
+        let coordinator = RefreshCoordinator(refresher: refresher, defaults: defaults, center: NotificationCenter())
+        defer { coordinator.stop() }
+
+        coordinator.refresh()
+        try? await Task.sleep(for: .milliseconds(40))
+        coordinator.setService(.claude, enabled: false)
+        coordinator.refreshService(.claude)
+        coordinator.setService(.claude, enabled: true)
+        try? await Task.sleep(for: .milliseconds(40))
+        open.finish()
+        await waitUntil {
+            coordinator.model.reading(for: .claude)?.status == .ok(remainingPercent: 82, resetsAt: nil)
+                && !coordinator.model.isRefreshing
+        }
+        try? await Task.sleep(for: .milliseconds(80))
+        #expect(await counter.batches == [[.codex, .claude], [.claude]])
+    }
+
+    /// 백오프 중 로그인 완료 뒤 사용자가 수동 새로고침을 누르면 대기분이 중복 조회되지 않고 1회만 늘어난다.
+    @Test func postLoginRefreshManualRefreshConsumesPending() async {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["claude"], forKey: ServicePreferences.defaultsKey)
+
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = TestClock(t0)
+        let counter = FetchCounter()
+        let refresher = QuotaRefresher(
+            now: { clock.current },
+            fetch: { services in
+                await counter.hit(services)
+                let n = await counter.count
+                return services.map {
+                    n == 1
+                        ? QuotaReading(service: $0, status: .failed("HTTP 429"), fetchedAt: clock.current, isRateLimited: true)
+                        : QuotaReading(service: $0, status: .ok(remainingPercent: 82, resetsAt: nil), fetchedAt: clock.current)
+                }
+            }
+        )
+        let coordinator = RefreshCoordinator(refresher: refresher, defaults: defaults, center: NotificationCenter())
+        coordinator.now = { clock.current }
+        defer { coordinator.stop() }
+
+        coordinator.refresh()
+        await waitUntil { !coordinator.model.isRefreshing }
+        coordinator.refreshService(.claude)
+        coordinator.refresh()
+        await waitUntil { !coordinator.model.isRefreshing }
+        try? await Task.sleep(for: .milliseconds(80))
+        #expect(await counter.batches.count == 2)
+    }
+
+    /// F3·F5 회귀: `RefreshCoordinator`의 로그인 상태 전이(미설치·실행 실패·진행 중·성공·시간 초과·취소·터미널 전환 성패·정상 조회 해제).
+    @Test func loginStateTransitionsInCoordinator() async throws {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["codex"], forKey: ServicePreferences.defaultsKey)
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("QuotaMini-coord-login-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        func makeExec(_ name: String, body: String, mode: Int = 0o700) throws -> String {
+            let url = dir.appendingPathComponent(name)
+            try Data("#!/bin/sh\n\(body)\n".utf8).write(to: url)
+            try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+            return url.path
+        }
+
+        let okScript = try makeExec("ok", body: "exit 0")
+        let slowScript = try makeExec("slow", body: "exec sleep 30")
+        let nonExec = try makeExec("noexec", body: "exit 0", mode: 0o600)
+
+        var locatedPath: String? = nil
+        var terminalShouldOpen = false
+        var terminalOpens = 0
+        var beeps = 0
+
+        let counter = FetchCounter()
+        let refresher = QuotaRefresher { services in
+            await counter.hit(services)
+            return services.map { QuotaReading(service: $0, status: .ok(remainingPercent: 91, resetsAt: nil)) }
+        }
+        let launcher = LoginLauncher(
+            locate: { _ in locatedPath },
+            terminalFallback: { _ in terminalOpens += 1; return terminalShouldOpen },
+            timeout: 0.25,
+            quickFailureThreshold: 0.05,
+            killGrace: 0.1
+        )
+        let coordinator = RefreshCoordinator(
+            refresher: refresher,
+            defaults: defaults,
+            center: NotificationCenter(),
+            loginLauncher: launcher
+        )
+        coordinator.onBeep = { beeps += 1 }
+        defer { coordinator.stop() }
+        coordinator.model.readings = [QuotaReading(service: .codex, status: .needsLogin("HTTP 401"))]
+
+        // 1) CLI 미설치: `.cliNotFound` 상태 + 경고음, 터미널 폴백 안 부름
+        #expect(coordinator.startLogin(.codex) == .cliNotFound)
+        #expect(coordinator.model.loginStates[.codex] == .cliNotFound)
+        #expect(beeps == 1)
+        #expect(terminalOpens == 0)
+
+        // 2) 실행 실패 + 터미널 열기 실패: `.failed` 상태 + 경고음
+        locatedPath = nonExec
+        terminalShouldOpen = false
+        #expect(coordinator.startLogin(.codex) == .launchFailed)
+        #expect(coordinator.model.loginStates[.codex] == .failed)
+        #expect(beeps == 2)
+        #expect(terminalOpens == 1)
+
+        // 3) 터미널 열기 실패 시 `.failed` 상태가 지워지지 않고 유지돼야 함(F3)
+        #expect(coordinator.openLoginInTerminal(.codex) == .failed)
+        #expect(coordinator.model.loginStates[.codex] == .failed)
+        #expect(beeps == 3)
+
+        // 4) 터미널 열기 성공 시에만 상태 해제
+        terminalShouldOpen = true
+        #expect(coordinator.openLoginInTerminal(.codex) == .opened)
+        #expect(coordinator.model.loginStates[.codex] == nil)
+        #expect(beeps == 3)
+
+        // 5) 실행 실패 + 터미널 자동 폴백 성공: 즉시 상태 해제, 경고음 없음
+        #expect(coordinator.startLogin(.codex) == .fellBackToTerminal)
+        #expect(coordinator.model.loginStates[.codex] == nil)
+        #expect(beeps == 3)
+
+        // 6) 시간 초과: `.signingIn` → `.failed`
+        locatedPath = slowScript
+        #expect(coordinator.startLogin(.codex) == .started)
+        #expect(coordinator.model.loginStates[.codex] == .signingIn)
+        await waitUntil { coordinator.model.loginStates[.codex] == .failed }
+        #expect(coordinator.model.loginStates[.codex] == .failed)
+
+        // 7) 취소: 진행 중 상태를 즉시 비움
+        #expect(coordinator.startLogin(.codex) == .started)
+        #expect(coordinator.model.loginStates[.codex] == .signingIn)
+        coordinator.cancelLogin(.codex)
+        #expect(coordinator.model.loginStates[.codex] == nil)
+
+        // 8) 성공: `.signingIn` → 해제 후 자동 재조회로 `.ok`
+        locatedPath = okScript
+        #expect(coordinator.startLogin(.codex) == .started)
+        await waitUntil {
+            coordinator.model.loginStates[.codex] == nil
+                && coordinator.model.reading(for: .codex)?.status == .ok(remainingPercent: 91, resetsAt: nil)
+                && !coordinator.model.isRefreshing
+        }
+        #expect(await counter.batches == [[.codex]])
+
+        // 9) 터미널 전환 시 CLI가 사라져 있으면 `.cliNotFound` + 경고음
+        locatedPath = nil
+        #expect(coordinator.openLoginInTerminal(.codex) == .cliNotFound)
+        #expect(coordinator.model.loginStates[.codex] == .cliNotFound)
+        #expect(beeps == 4)
+
+        // 10) 정상(`.ok`) 결과가 반영되면 남아 있던 로그인 상태가 지워짐
+        coordinator.refresh()
+        await waitUntil { !coordinator.model.isRefreshing }
+        #expect(coordinator.model.loginStates[.codex] == nil)
+
+        // N4: 팝오버 닫힘 조건(성공 진행만 닫고, 즉시 오류 안내는 열린 채 유지)
+        #expect(LoginLauncher.StartResult.started.closesPopover)
+        #expect(LoginLauncher.StartResult.fellBackToTerminal.closesPopover)
+        #expect(!LoginLauncher.StartResult.cliNotFound.closesPopover)
+        #expect(!LoginLauncher.StartResult.launchFailed.closesPopover)
+        #expect(LoginLauncher.TerminalOpenResult.opened.closesPopover)
+        #expect(!LoginLauncher.TerminalOpenResult.cliNotFound.closesPopover)
+        #expect(!LoginLauncher.TerminalOpenResult.failed.closesPopover)
+    }
+
+    /// N2 회귀: 로그인 대기 중 정기 조회가 정상(`%`)으로 회복되면 화면 상태뿐 아니라
+    /// 백그라운드 로그인 프로세스도 즉시 종료하고, 이후 터미널 폴백이 열리지 않아야 한다.
+    @Test func okReadingCancelsActiveBackgroundLoginWithoutTerminalFallback() async throws {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["codex"], forKey: ServicePreferences.defaultsKey)
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("QuotaMini-n2-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let pidFile = dir.appendingPathComponent("cli.pid")
+        let script = dir.appendingPathComponent("slow-fail-cli")
+        try Data("#!/bin/sh\necho $$ > '\(pidFile.path)'\nexec sleep 30\n".utf8).write(to: script)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+
+        var terminalOpens = 0
+        let launcher = LoginLauncher(
+            locate: { _ in script.path },
+            terminalFallback: { _ in terminalOpens += 1; return true },
+            timeout: 10,
+            quickFailureThreshold: 10,
+            killGrace: 0.15
+        )
+        let refresher = QuotaRefresher { services in
+            services.map { QuotaReading(service: $0, status: .ok(remainingPercent: 77, resetsAt: nil)) }
+        }
+        let coordinator = RefreshCoordinator(
+            refresher: refresher,
+            defaults: defaults,
+            center: NotificationCenter(),
+            loginLauncher: launcher
+        )
+        defer { coordinator.stop() }
+        coordinator.model.readings = [QuotaReading(service: .codex, status: .needsLogin("HTTP 401"))]
+
+        #expect(coordinator.startLogin(.codex) == .started)
+        #expect(coordinator.model.loginStates[.codex] == .signingIn)
+
+        var childPID: pid_t?
+        let pidDeadline = Date().addingTimeInterval(2)
+        while childPID == nil && Date() < pidDeadline {
+            if let text = try? String(contentsOf: pidFile, encoding: .utf8),
+               let parsed = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)), parsed > 0 {
+                childPID = parsed
+            } else {
+                try? await Task.sleep(for: .milliseconds(15))
+            }
+        }
+        let pid = try #require(childPID)
+
+        coordinator.refresh()
+        await waitUntil {
+            coordinator.model.reading(for: .codex)?.status == .ok(remainingPercent: 77, resetsAt: nil)
+                && !coordinator.model.isRefreshing
+        }
+        #expect(coordinator.model.loginStates[.codex] == nil)
+
+        var exited = false
+        let exitDeadline = Date().addingTimeInterval(2)
+        while Date() < exitDeadline {
+            if Darwin.kill(pid, 0) != 0 { exited = true; break }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(exited, "정상 조회 회복 시 백그라운드 로그인 프로세스도 즉시 종료돼야 함")
+        try? await Task.sleep(for: .milliseconds(120))
+        #expect(terminalOpens == 0, "정상 표시 중 터미널 폴백이 열리지 않아야 함")
+    }
+
+    /// N5 회귀: 여러 서비스를 함께 조회할 때 한 서비스가 `showEarly`로 먼저 정상(`%`)이 되면
+    /// 나머지 서비스 조회가 끝나기 전에도 백그라운드 로그인을 즉시 취소해 터미널 폴백이 열리지 않아야 한다.
+    @Test func earlyOkReadingCancelsActiveBackgroundLoginWhileOtherServiceInFlight() async throws {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["codex", "claude"], forKey: ServicePreferences.defaultsKey)
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("QuotaMini-n5-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let pidFile = dir.appendingPathComponent("cli.pid")
+        let script = dir.appendingPathComponent("slow-cli")
+        try Data("#!/bin/sh\necho $$ > '\(pidFile.path)'\nexec sleep 30\n".utf8).write(to: script)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+
+        var terminalOpens = 0
+        let launcher = LoginLauncher(
+            locate: { _ in script.path },
+            terminalFallback: { _ in terminalOpens += 1; return true },
+            timeout: 10,
+            quickFailureThreshold: 10,
+            killGrace: 0.15
+        )
+        let (gate, releaseClaude) = AsyncStream<Void>.makeStream()
+        let refresher = QuotaRefresher(progressiveFetch: { _, onReading in
+            let codexOk = QuotaReading(service: .codex, status: .ok(remainingPercent: 77, resetsAt: nil))
+            await onReading(codexOk)
+            for await _ in gate { break }
+            return [codexOk, QuotaReading(service: .claude, status: .ok(remainingPercent: 85, resetsAt: nil))]
+        })
+        let coordinator = RefreshCoordinator(
+            refresher: refresher,
+            defaults: defaults,
+            center: NotificationCenter(),
+            loginLauncher: launcher
+        )
+        defer {
+            releaseClaude.finish()
+            coordinator.stop()
+        }
+        coordinator.model.readings = [
+            QuotaReading(service: .codex, status: .needsLogin("HTTP 401")),
+            QuotaReading(service: .claude, status: .ok(remainingPercent: 85, resetsAt: nil)),
+        ]
+
+        #expect(coordinator.startLogin(.codex) == .started)
+        #expect(coordinator.model.loginStates[.codex] == .signingIn)
+
+        var childPID: pid_t?
+        let pidDeadline = Date().addingTimeInterval(2)
+        while childPID == nil && Date() < pidDeadline {
+            if let text = try? String(contentsOf: pidFile, encoding: .utf8),
+               let parsed = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)), parsed > 0 {
+                childPID = parsed
+            } else {
+                try? await Task.sleep(for: .milliseconds(15))
+            }
+        }
+        let pid = try #require(childPID)
+
+        coordinator.refresh()
+        await waitUntil { coordinator.model.reading(for: .codex)?.status == .ok(remainingPercent: 77, resetsAt: nil) }
+        #expect(coordinator.model.isRefreshing, "Claude 조회가 아직 진행 중이어야 함")
+        #expect(coordinator.model.loginStates[.codex] == nil)
+
+        var exited = false
+        let exitDeadline = Date().addingTimeInterval(2)
+        while Date() < exitDeadline {
+            if Darwin.kill(pid, 0) != 0 { exited = true; break }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(exited, "먼저 도착한 정상 결과(showEarly) 시점에 백그라운드 로그인도 즉시 종료돼야 함")
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(terminalOpens == 0, "조기 정상 표시 뒤 터미널 폴백이 열리지 않아야 함")
+
+        releaseClaude.finish()
+        await waitUntil { !coordinator.model.isRefreshing }
+    }
+
+    /// F2·N4·N6 회귀: 로그인 진행 중·실패·미설치 상태에서 정기 조회가 일시 실패(`-`)나 조회 전(`…`)이어도
+    /// 취소·터미널 복구 버튼이 화면에 그대로 유지되고, 정상(`.ok`)이 되면 숨겨진다.
+    /// 단독 실행 시 첫 렌더 픽셀 차이에 영향을 받지 않도록 표시 조건 함수와 렌더링 이미지 높이를 함께 검증한다.
+    @Test func loginControlsStayVisibleDuringTransientFailureAndHideOnOk() throws {
+        // 1) 표시 조건 분기 직접 검증
+        #expect(!PopoverView.showsLoginControls(status: .failed("network"), loginState: nil))
+        #expect(!PopoverView.showsLoginControls(status: nil, loginState: nil))
+        #expect(PopoverView.showsLoginControls(status: .needsLogin("401"), loginState: nil))
+        for state in [QuotaModel.LoginState.signingIn, .failed, .cliNotFound] {
+            #expect(PopoverView.showsLoginControls(status: .failed("network"), loginState: state))
+            #expect(PopoverView.showsLoginControls(status: nil, loginState: state))
+            #expect(PopoverView.showsLoginControls(status: .needsLogin("401"), loginState: state))
+            #expect(!PopoverView.showsLoginControls(status: .ok(remainingPercent: 80, resetsAt: nil), loginState: state))
+        }
+        #expect(!PopoverView.showsLoginControls(status: .ok(remainingPercent: 80, resetsAt: nil), loginState: nil))
+
+        // 2) 실제 팝오버 렌더링 높이 검증(버튼 줄이 추가되면 높이가 뚜렷하게 커짐)
+        func renderHeight(_ model: QuotaModel) -> Int? {
+            let renderer = ImageRenderer(content: PopoverView(model: model, onRefresh: {}, onQuit: {}))
+            renderer.scale = 1
+            return renderer.cgImage?.height
+        }
+
+        let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
+        func makeModel(status: QuotaStatus?, loginState: QuotaModel.LoginState?) -> QuotaModel {
+            let m = QuotaModel()
+            m.enabledServices = [.codex]
+            m.readings = status.map { [QuotaReading(service: .codex, status: $0, fetchedAt: fixedDate)] } ?? []
+            m.lastUpdated = fixedDate
+            if let loginState { m.loginStates[.codex] = loginState }
+            return m
+        }
+
+        let failedPlainHeight = try #require(renderHeight(makeModel(status: .failed("network"), loginState: nil)))
+        let pendingPlainHeight = try #require(renderHeight(makeModel(status: nil, loginState: nil)))
+        for state in [QuotaModel.LoginState.signingIn, .failed, .cliNotFound] {
+            let failedWithControlsHeight = try #require(renderHeight(makeModel(status: .failed("network"), loginState: state)))
+            #expect(failedWithControlsHeight > failedPlainHeight, "상태가 - 여도 \(state) 컨트롤은 보여야 함")
+            let pendingWithControlsHeight = try #require(renderHeight(makeModel(status: nil, loginState: state)))
+            #expect(pendingWithControlsHeight > pendingPlainHeight, "조회 전(…) 상태여도 \(state) 컨트롤은 보여야 함")
+        }
+
+        let okPlainHeight = try #require(renderHeight(makeModel(status: .ok(remainingPercent: 80, resetsAt: nil), loginState: nil)))
+        let okWithStaleStateHeight = try #require(renderHeight(makeModel(status: .ok(remainingPercent: 80, resetsAt: nil), loginState: .failed)))
+        #expect(okWithStaleStateHeight == okPlainHeight, "정상(%) 상태에서는 로그인 컨트롤을 숨겨야 함")
+    }
 }
 
 @MainActor @Suite struct LoginLauncherTests {
-    private func makeScript(_ body: String) throws -> (dir: URL, script: URL) {
+    private func makeScript(_ body: String, shell: String = "/bin/sh") throws -> (dir: URL, script: URL) {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("QuotaMini-launcher-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let script = dir.appendingPathComponent("fake-cli")
-        try Data("#!/bin/sh\n\(body)\n".utf8).write(to: script)
+        try Data("#!\(shell)\n\(body)\n".utf8).write(to: script)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
         return (dir, script)
+    }
+
+    private func waitForPID(in file: URL, timeout: TimeInterval = 2) async -> pid_t? {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if let text = try? String(contentsOf: file, encoding: .utf8),
+               let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 0 {
+                return pid
+            }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        return nil
+    }
+
+    private func waitUntilProcessExits(_ pid: pid_t, timeout: TimeInterval = 2) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if Darwin.kill(pid, 0) != 0 { return true }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        return Darwin.kill(pid, 0) != 0
     }
 
     @Test func resolvesTerminalApplication() {
@@ -1724,30 +2360,29 @@ import Testing
         #expect(url?.lastPathComponent == "Terminal.app")
     }
 
-    /// 백그라운드 CLI 로그인이 성공(종료 코드 0)하면 터미널을 열지 않고 완료 콜백을 호출한다.
+    /// L2: 백그라운드 CLI 로그인이 실제로 stdin에서 EOF를 만나지 않고 열린 상태를 유지하며 0으로 끝나야 한다.
     @Test func backgroundLoginSucceedsWithoutOpeningTerminalAndKeepsStdinOpen() async throws {
+        // POSIX select(2): stdin이 열려 있으면 0.15초 대기 후 비어 있음(exit 0), /dev/null(즉시 EOF)이면 즉시 읽기 가능(exit 9).
         let (dir, script) = try makeScript("""
-            # stdin이 즉시 EOF로 닫혀 있지 않은지 확인(짧게 대기 후 0 종료)
-            if [ -n "$SSH_CONNECTION" ] || [ -n "$BROWSER" ]; then exit 2; fi
-            sleep 0.1
-            exit 0
+            if [ -n "${SSH_CONNECTION:-}" ] || [ -n "${BROWSER:-}" ] || [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then exit 2; fi
+            /usr/bin/python3 -c 'import select, sys; r, _, _ = select.select([0], [], [], 0.15); sys.exit(9 if r else 0)'
             """)
         defer { try? FileManager.default.removeItem(at: dir) }
 
         var fallbackCount = 0
-        var completedResult: Bool?
+        var completions: [LoginLauncher.Completion] = []
         let launcher = LoginLauncher(
             locate: { _ in script.path },
             terminalFallback: { _ in fallbackCount += 1; return true },
             timeout: 5
         )
 
-        #expect(launcher.start(.claude) { completedResult = $0 })
+        #expect(launcher.start(.claude) { completions.append($0) } == .started)
         let deadline = Date().addingTimeInterval(3)
-        while completedResult == nil && Date() < deadline {
+        while completions.isEmpty && Date() < deadline {
             try await Task.sleep(for: .milliseconds(25))
         }
-        #expect(completedResult == true)
+        #expect(completions == [.succeeded], "stdin이 열려 있어야 exit 0(EOF면 exit 9)")
         #expect(fallbackCount == 0, "성공 시 터미널 폴백을 열지 않아야 함")
     }
 
@@ -1757,7 +2392,7 @@ import Testing
         defer { try? FileManager.default.removeItem(at: dir) }
 
         var fallbackServices: [Service] = []
-        var completedResult: Bool?
+        var completions: [LoginLauncher.Completion] = []
         let launcher = LoginLauncher(
             locate: { _ in script.path },
             terminalFallback: { fallbackServices.append($0); return true },
@@ -1765,49 +2400,64 @@ import Testing
             quickFailureThreshold: 10
         )
 
-        #expect(launcher.start(.antigravity) { completedResult = $0 })
+        #expect(launcher.start(.antigravity) { completions.append($0) } == .started)
         let deadline = Date().addingTimeInterval(3)
-        while completedResult == nil && Date() < deadline {
+        while completions.isEmpty && Date() < deadline {
             try await Task.sleep(for: .milliseconds(25))
         }
-        #expect(completedResult == false)
+        #expect(completions == [.fellBackToTerminal])
         #expect(fallbackServices == [.antigravity])
     }
 
-    /// 로그인 제한 시간을 넘기면 터미널을 열지 않고 프로세스를 정리한다.
+    /// L2: 로그인 제한 시간을 넘기면 터미널을 열지 않고 실제 자식 프로세스까지 종료한다.
     @Test func timeoutTerminatesProcessWithoutTerminalFallback() async throws {
-        let (dir, script) = try makeScript("sleep 30")
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("QuotaMini-launcher-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
+        let pidFile = dir.appendingPathComponent("child.pid")
+        let script = dir.appendingPathComponent("slow-cli")
+        try Data("#!/bin/sh\necho $$ > '\(pidFile.path)'\nexec sleep 30\n".utf8).write(to: script)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
 
         var fallbackCount = 0
-        var completedResult: Bool?
+        var completions: [LoginLauncher.Completion] = []
         let launcher = LoginLauncher(
             locate: { _ in script.path },
             terminalFallback: { _ in fallbackCount += 1; return true },
-            timeout: 0.2,
-            killGrace: 0.1
+            timeout: 1.0,
+            killGrace: 0.15
         )
 
-        #expect(launcher.start(.codex) { completedResult = $0 })
+        #expect(launcher.start(.codex) { completions.append($0) } == .started)
+        let childPID = try #require(await waitForPID(in: pidFile))
         let deadline = Date().addingTimeInterval(3)
-        while completedResult == nil && Date() < deadline {
+        while completions.isEmpty && Date() < deadline {
             try await Task.sleep(for: .milliseconds(25))
         }
-        #expect(completedResult == false)
+        #expect(completions == [.timedOut])
         #expect(fallbackCount == 0)
+        #expect(await waitUntilProcessExits(childPID), "시간 초과 시 자식 프로세스가 실제로 종료돼야 함")
     }
 
-    /// 같은 서비스의 다시 로그인을 거듭 눌러도 이전 프로세스를 정리하고 새 시도를 정상 완료한다.
+    /// L2: 같은 서비스의 다시 로그인을 거듭 누르면 이전 자식 프로세스를 실제로 종료하고 새 시도만 완료 콜백을 호출한다.
     @Test func restartingSameServiceReplacesPriorAttempt() async throws {
-        let (dir, slowScript) = try makeScript("sleep 30")
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("QuotaMini-launcher-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
+        let pidFile = dir.appendingPathComponent("first.pid")
+        let slowScript = dir.appendingPathComponent("slow-cli")
+        try Data("#!/bin/sh\necho $$ > '\(pidFile.path)'\nexec sleep 30\n".utf8).write(to: slowScript)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: slowScript.path)
+
         let fastScript = dir.appendingPathComponent("fast-cli")
         try Data("#!/bin/sh\nexit 0\n".utf8).write(to: fastScript)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fastScript.path)
 
         var useFast = false
-        var firstCompleted: Bool?
-        var secondCompleted: Bool?
+        var firstCompletions: [LoginLauncher.Completion] = []
+        var secondCompletions: [LoginLauncher.Completion] = []
         let launcher = LoginLauncher(
             locate: { _ in useFast ? fastScript.path : slowScript.path },
             terminalFallback: { _ in false },
@@ -1815,17 +2465,129 @@ import Testing
             killGrace: 0.1
         )
 
-        #expect(launcher.start(.claude) { firstCompleted = $0 })
-        try await Task.sleep(for: .milliseconds(50))
+        #expect(launcher.start(.claude) { firstCompletions.append($0) } == .started)
+        let firstPID = try #require(await waitForPID(in: pidFile))
         useFast = true
-        #expect(launcher.start(.claude) { secondCompleted = $0 })
+        #expect(launcher.start(.claude) { secondCompletions.append($0) } == .started)
 
         let deadline = Date().addingTimeInterval(3)
-        while secondCompleted == nil && Date() < deadline {
+        while secondCompletions.isEmpty && Date() < deadline {
             try await Task.sleep(for: .milliseconds(25))
         }
-        #expect(firstCompleted == nil, "교체된 이전 시도는 완료 콜백을 호출하지 않음")
-        #expect(secondCompleted == true)
+        #expect(firstCompletions.isEmpty, "교체된 이전 시도는 완료 콜백을 호출하지 않음")
+        #expect(secondCompletions == [.succeeded])
+        #expect(await waitUntilProcessExits(firstPID), "교체된 이전 자식 프로세스가 실제로 종료돼야 함")
         launcher.cancelAll()
+    }
+
+    /// M2: 대기 중인 브라우저 로그인을 터미널 복구로 전환하면 기존 자식을 종료하고 터미널을 1회 연다.
+    @Test func switchToTerminalCancelsBackgroundProcessAndOpensTerminal() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("QuotaMini-launcher-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let pidFile = dir.appendingPathComponent("stuck.pid")
+        let script = dir.appendingPathComponent("stuck-cli")
+        try Data("#!/bin/sh\necho $$ > '\(pidFile.path)'\nexec sleep 30\n".utf8).write(to: script)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+
+        var fallbackServices: [Service] = []
+        var completions: [LoginLauncher.Completion] = []
+        let launcher = LoginLauncher(
+            locate: { _ in script.path },
+            terminalFallback: { fallbackServices.append($0); return true },
+            timeout: 5,
+            killGrace: 0.1
+        )
+
+        #expect(launcher.start(.codex) { completions.append($0) } == .started)
+        let stuckPID = try #require(await waitForPID(in: pidFile))
+        #expect(launcher.switchToTerminal(.codex) == .opened)
+        #expect(fallbackServices == [.codex])
+        #expect(await waitUntilProcessExits(stuckPID))
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(completions.isEmpty, "수동 취소·전환 후 이전 완료 콜백이 오지 않아야 함")
+    }
+
+    /// F3 회귀: CLI가 설치되어 있지 않으면 터미널 폴백 없이 `.cliNotFound`를 돌려준다.
+    @Test func missingCLIReturnsCliNotFoundWithoutTerminalFallback() {
+        var fallbackCount = 0
+        var completions: [LoginLauncher.Completion] = []
+        let launcher = LoginLauncher(
+            locate: { _ in nil },
+            terminalFallback: { _ in fallbackCount += 1; return true }
+        )
+        #expect(launcher.start(.claude) { completions.append($0) } == .cliNotFound)
+        #expect(launcher.switchToTerminal(.claude) == .cliNotFound)
+        #expect(fallbackCount == 0)
+        #expect(completions.isEmpty)
+    }
+
+    /// F3·F5 회귀: 프로세스 실행(`process.run`) 실패 시 터미널 폴백 성공이면 `.fellBackToTerminal`, 실패면 `.launchFailed`.
+    @Test func spawnFailureFallsBackOrReportsLaunchFailed() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("QuotaMini-spawn-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let nonExec = dir.appendingPathComponent("cli")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: nonExec)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: nonExec.path)
+
+        for opened in [true, false] {
+            var completions: [LoginLauncher.Completion] = []
+            var fallbackCount = 0
+            let launcher = LoginLauncher(
+                locate: { _ in nonExec.path },
+                terminalFallback: { _ in fallbackCount += 1; return opened }
+            )
+            let result = launcher.start(.codex) { completions.append($0) }
+            try await Task.sleep(for: .milliseconds(60))
+            #expect(result == (opened ? .fellBackToTerminal : .launchFailed))
+            #expect(fallbackCount == 1)
+            #expect(completions.isEmpty)
+        }
+    }
+
+    /// F5 회귀: 빠른 오류 임계시간 이후의 지연 실패는 터미널 폴백을 열지 않고 `.failed`를 보고한다.
+    @Test func lateFailureReportsFailedWithoutTerminalFallback() async throws {
+        let (dir, script) = try makeScript("sleep 0.25\nexit 1")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        var completions: [LoginLauncher.Completion] = []
+        var fallbackCount = 0
+        let launcher = LoginLauncher(
+            locate: { _ in script.path },
+            terminalFallback: { _ in fallbackCount += 1; return true },
+            quickFailureThreshold: 0.05
+        )
+        #expect(launcher.start(.codex) { completions.append($0) } == .started)
+        let deadline = Date().addingTimeInterval(3)
+        while completions.isEmpty && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(completions == [.failed])
+        #expect(fallbackCount == 0)
+    }
+
+    /// F5 회귀: SIGTERM을 무시하는 자식 프로세스도 유예 시간 뒤 SIGKILL로 강제 종료된다.
+    @Test func sigtermIgnoringChildIsKilledAfterGrace() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("QuotaMini-sigterm-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let pidFile = dir.appendingPathComponent("child.pid")
+        let script = dir.appendingPathComponent("stubborn-cli")
+        try Data("#!/bin/sh\ntrap '' TERM\necho $$ > '\(pidFile.path)'\nwhile :; do sleep 0.1; done\n".utf8).write(to: script)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+
+        let launcher = LoginLauncher(
+            locate: { _ in script.path },
+            terminalFallback: { _ in true },
+            killGrace: 0.2
+        )
+        #expect(launcher.start(.claude) == .started)
+        let childPID = try #require(await waitForPID(in: pidFile))
+        launcher.cancel(.claude)
+        #expect(await waitUntilProcessExits(childPID, timeout: 3))
     }
 }

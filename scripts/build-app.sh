@@ -13,8 +13,8 @@
 set -euo pipefail
 cd "${0:A:h}/.."
 
-VERSION="1.2.7"
-BUILD="15"
+VERSION="1.2.8"
+BUILD="16"
 BUNDLE_ID="com.eungillee.QuotaMini"
 APP="dist/QuotaMini.app"
 NOTARIZE=0

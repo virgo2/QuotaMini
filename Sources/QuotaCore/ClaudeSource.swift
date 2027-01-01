@@ -236,8 +236,11 @@ public enum ClaudeSource {
             // 2.1.355·2.1.358 모두 토큰 서버가 느리면 약 8.5초 뒤 저장하지 않고 스스로 끝난다(가짜 서버로 확인).
             // 20초 제한은 그보다 길게 두어 앱이 먼저 끊지 않게 할 뿐, CLI가 스스로 끝나는 것은 막지 못한다.
             let environment = ["BROWSER": "/usr/bin/false"]
+            let unsetEnv: Set<String> = ["CLAUDE_CONFIG_DIR"]
             let version = try await Shell.run(
-                claude, ["--version"], environment: environment, currentDirectory: tmp, timeout: 10, maxOutput: 256
+                claude, ["--version"],
+                environment: environment, unsetEnvironment: unsetEnv,
+                currentDirectory: tmp, timeout: 10, maxOutput: 256
             )
             // 2.1.317 이상임이 확인될 때만 갱신 명령을 실행한다. 종료 코드가 0이 아니거나 버전을 판독할 수 없으면
             // 갱신을 실행하지 않고 일시 실패(.failed)로 돌려 실제 로그인 만료(?)와 구분한다.
@@ -248,6 +251,7 @@ public enum ClaudeSource {
             let pluginList = try await Shell.run(
                 claude, ["plugin", "list"],
                 environment: environment,
+                unsetEnvironment: unsetEnv,
                 currentDirectory: tmp,
                 timeout: commandTimeout,
                 maxOutput: 0,
@@ -257,6 +261,7 @@ public enum ClaudeSource {
                 _ = try await Shell.run(
                     claude, ["auth", "status", "--json"],
                     environment: environment,
+                    unsetEnvironment: unsetEnv,
                     currentDirectory: tmp,
                     timeout: commandTimeout,
                     maxOutput: 0,

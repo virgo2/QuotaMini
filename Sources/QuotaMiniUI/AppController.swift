@@ -8,8 +8,11 @@ import SwiftUI
     let model: QuotaModel
     private let refresher: QuotaRefresher
     private let defaults: UserDefaults
+    private let loginLauncher: LoginLauncher
     /// 테스트에서 결정적인 시각 제어를 위해 교체할 수 있는 시계.
     var now: () -> Date = Date.init
+    /// 테스트에서 실제 시스템 경고음을 울리지 않고 호출 횟수만 확인하도록 교체할 수 있다.
+    var onBeep: () -> Void = { NSSound.beep() }
     private let onModelChange: () -> Void
     /// 서비스별로 마지막 반영한 스냅샷 순번. 병합 스냅샷에서 이미 반영한 서비스 결과가 중복 적용되지 않게 한다.
     private var lastAppliedSequenceByService: [Service: UInt64] = [:]
@@ -24,6 +27,12 @@ import SwiftUI
     private var servicesAttemptedSinceReconnect: Set<Service> = []
     /// 다른 조회가 진행 중일 때 도착한 복구 요청을 보류해 두고, 진행 중인 조회가 끝난 뒤 대상을 다시 평가한다.
     private var pendingNetworkReconnect = false
+    /// 해당 서비스가 이미 조회 중이거나 숨김 상태일 때 로그인 완료 알림이 오면 기록해 두었다가,
+    /// 로그인 이후의 신규 조회가 실행될 때까지 재조회 필요 여부를 보존한다.
+    private var pendingPostLoginRefreshes: Set<Service> = []
+    /// 로그인 완료 시점의 세대 번호. 이 시점 이후에 실제로 새로 시작한 조회만 대기 상태를 해제한다.
+    private var postLoginGeneration: UInt64 = 0
+    private var postLoginGenerationByService: [Service: UInt64] = [:]
     /// 서비스별 마지막 조회 완료 시각(개별 주기 계산 기준).
     private(set) var lastAttempted: [Service: Date] = [:]
     /// 서비스별 연속 HTTP 429 횟수.
@@ -50,11 +59,13 @@ import SwiftUI
         wakeDelay: TimeInterval = RefreshPolicy.wakeDelay,
         networkReconnectDelay: TimeInterval = RefreshPolicy.networkReconnectDelay,
         monitorNetwork: Bool? = nil,
+        loginLauncher: LoginLauncher = LoginLauncher(),
         onModelChange: @escaping () -> Void = {}
     ) {
         self.model = model
         self.refresher = refresher
         self.defaults = defaults
+        self.loginLauncher = loginLauncher
         self.onModelChange = onModelChange
         // 단위 시험에서 별도 NotificationCenter를 주입할 때는 실제 기기 네트워크 감시를 끄고 결정적으로 시험한다.
         let shouldMonitorNetwork = monitorNetwork ?? (center === NSWorkspace.shared.notificationCenter)
@@ -89,6 +100,70 @@ import SwiftUI
 
     func stop() {
         autoRefresher.stop()
+        loginLauncher.cancelAll()
+    }
+
+    func cancelAllLogins() {
+        loginLauncher.cancelAll()
+    }
+
+    /// 백그라운드 브라우저 로그인을 시작하고 `QuotaModel.loginStates`를 전이한다.
+    @discardableResult
+    func startLogin(_ service: Service) -> LoginLauncher.StartResult {
+        model.loginStates[service] = .signingIn
+        let result = loginLauncher.start(service) { [weak self] completion in
+            guard let self else { return }
+            switch completion {
+            case .succeeded:
+                self.model.loginStates.removeValue(forKey: service)
+                self.refreshService(service)
+            case .fellBackToTerminal:
+                self.model.loginStates.removeValue(forKey: service)
+            case .failed, .timedOut:
+                if case .ok = self.model.reading(for: service)?.status {
+                    self.model.loginStates.removeValue(forKey: service)
+                } else {
+                    self.model.loginStates[service] = .failed
+                }
+            }
+        }
+        switch result {
+        case .started:
+            break
+        case .fellBackToTerminal:
+            model.loginStates.removeValue(forKey: service)
+        case .cliNotFound:
+            model.loginStates[service] = .cliNotFound
+            onBeep()
+        case .launchFailed:
+            model.loginStates[service] = .failed
+            onBeep()
+        }
+        return result
+    }
+
+    /// 진행 중인 로그인이나 오류 안내를 취소한다.
+    func cancelLogin(_ service: Service) {
+        loginLauncher.cancel(service)
+        model.loginStates.removeValue(forKey: service)
+    }
+
+    /// 진행 중인 백그라운드 로그인을 취소하고 터미널 폴백으로 전환한다.
+    /// 터미널 열기에 성공한 뒤에만 오류·진행 상태를 지우고, 실패하면 원인에 맞는 상태를 남긴다.
+    @discardableResult
+    func openLoginInTerminal(_ service: Service) -> LoginLauncher.TerminalOpenResult {
+        let result = loginLauncher.switchToTerminal(service)
+        switch result {
+        case .opened:
+            model.loginStates.removeValue(forKey: service)
+        case .cliNotFound:
+            model.loginStates[service] = .cliNotFound
+            onBeep()
+        case .failed:
+            model.loginStates[service] = .failed
+            onBeep()
+        }
+        return result
     }
 
     /// 수동 새로고침 및 최초 조회: 현재 활성화된 모든 서비스를 백오프와 무관하게 조회한다.
@@ -97,8 +172,22 @@ import SwiftUI
     }
 
     /// 브라우저 로그인 완료 직후 해당 서비스만 즉시 다시 조회해 `?`를 최신 %로 갱신한다.
+    /// - 숨김 상태이면 조회하지 않고 재조회 필요 여부만 보존해 두었다가, 다시 켠 뒤 로그인 이후 신규 조회로 반영한다.
+    /// - 로그인 전부터 진행 중이던 조회가 있으면 거기에 합류하지 않고 끝난 뒤 새 조회를 1회 더 실행한다.
+    /// - 직전 조회가 HTTP 429 백오프 중이면 만료 전 자동 재요청을 보내지 않고 만료 시 정기 조회로 갱신한다.
     func refreshService(_ service: Service) {
+        postLoginGeneration &+= 1
+        postLoginGenerationByService[service] = postLoginGeneration
+        pendingPostLoginRefreshes.insert(service)
+
         guard model.enabledServices.contains(service) else { return }
+        guard !isInFlight(service) else { return }
+        let current = now()
+        guard !isBackedOff(service, at: current) else {
+            if pendingRefreshes == 0 { scheduleNextRefresh(at: current) }
+            return
+        }
+        pendingPostLoginRefreshes.remove(service)
         refresh(services: [service], updatesLastUpdated: true)
     }
 
@@ -231,6 +320,7 @@ import SwiftUI
             autoRefresher.cancelScheduled()
         }
         let capturedReconnectGeneration = isTrackingReconnectWindow ? reconnectGeneration : nil
+        let capturedPostLoginGeneration = postLoginGeneration
         for service in services {
             inFlightServiceCounts[service, default: 0] += 1
         }
@@ -244,7 +334,8 @@ import SwiftUI
                 snapshot: snapshot,
                 requestedServices: services,
                 updatesLastUpdated: updatesLastUpdated,
-                reconnectGeneration: capturedReconnectGeneration
+                reconnectGeneration: capturedReconnectGeneration,
+                postLoginGeneration: capturedPostLoginGeneration
             )
         }
     }
@@ -253,7 +344,8 @@ import SwiftUI
         snapshot: QuotaRefresher.Snapshot,
         requestedServices: [Service],
         updatesLastUpdated: Bool,
-        reconnectGeneration capturedGeneration: UInt64?
+        reconnectGeneration capturedGeneration: UInt64?,
+        postLoginGeneration capturedPostLoginGeneration: UInt64
     ) {
         for service in requestedServices {
             let remaining = (inFlightServiceCounts[service] ?? 0) - 1
@@ -268,8 +360,24 @@ import SwiftUI
         if let capturedGeneration, isTrackingReconnectWindow, capturedGeneration == reconnectGeneration {
             servicesAttemptedSinceReconnect.formUnion(snapshot.startedServices)
         }
+        // 로그인 완료 이후에 실제로 새 조회를 시작한 서비스만 로그인 후 재조회 대기를 해제한다.
+        for service in snapshot.startedServices {
+            if let required = postLoginGenerationByService[service], capturedPostLoginGeneration >= required {
+                pendingPostLoginRefreshes.remove(service)
+            }
+        }
         pendingRefreshes -= 1
         applyIfNewer(snapshot, updatesLastUpdated: updatesLastUpdated)
+        if !pendingPostLoginRefreshes.isEmpty {
+            let current = now()
+            let ready = model.enabledServices.filter {
+                pendingPostLoginRefreshes.contains($0) && !isInFlight($0) && !isBackedOff($0, at: current)
+            }
+            if !ready.isEmpty {
+                pendingPostLoginRefreshes.subtract(ready)
+                refresh(services: ready, updatesLastUpdated: true)
+            }
+        }
         guard pendingRefreshes == 0 else { return }
         if pendingNetworkReconnect {
             pendingNetworkReconnect = false
@@ -285,14 +393,19 @@ import SwiftUI
     }
 
     /// 먼저 끝난 서비스의 결과를 나머지를 기다리지 않고 화면에 채운다.
-    /// 표시만 바꾼다. 조회 시각·429 횟수·직전 값 유지는 뒤이어 오는 전체 결과(`applyIfNewer`)에서 한 번만 처리한다.
+    /// 표시와 진행 중 로그인 취소만 먼저 반영한다. 조회 시각·429 횟수·직전 값 유지는 뒤이어 오는 전체 결과(`applyIfNewer`)에서 한 번만 처리한다.
     func showEarly(_ reading: QuotaReading) {
         let service = reading.service
         guard model.enabledServices.contains(service) else { return }
-        if case .failed = reading.status {
+        switch reading.status {
+        case .failed:
             // 보여 줄 값이 이미 있으면 유지할지 판단이 필요하므로 전체 결과에 맡긴다.
             guard model.reading(for: service) == nil else { return }
-        } else {
+        case .ok:
+            clearStale(service)
+            model.loginStates.removeValue(forKey: service)
+            loginLauncher.cancel(service)
+        case .needsLogin:
             clearStale(service)
         }
         model.readings = model.enabledServices.compactMap { $0 == service ? reading : model.reading(for: $0) }
@@ -326,7 +439,12 @@ import SwiftUI
             updateBackoff(for: service, reading: incoming, at: referenceTime)
 
             switch incoming.status {
-            case .ok, .needsLogin:
+            case .ok:
+                clearStale(service)
+                model.loginStates.removeValue(forKey: service)
+                loginLauncher.cancel(service)
+                updatedReadings.append(incoming)
+            case .needsLogin:
                 clearStale(service)
                 updatedReadings.append(incoming)
             case let .failed(reason):
@@ -485,7 +603,6 @@ import SwiftUI
     private let popover = NSPopover()
     private var coordinator: RefreshCoordinator!
     private let launchAtLogin = LaunchAtLogin()
-    private let loginLauncher = LoginLauncher()
     private nonisolated(unsafe) var willTerminateObserver: NSObjectProtocol?
     /// 팝오버가 열린 동안 바깥 클릭·Esc·앱 비활성화·Space 전환을 감지해 닫는다.
     /// 메뉴바 앱은 팝오버를 열어도 활성 앱이 되지 못할 때가 있고, 반대로 팝오버 안을 눌러 활성 앱이 된 뒤
@@ -528,6 +645,8 @@ import SwiftUI
             onQuit: { NSApp.terminate(nil) },
             onSetInterval: { [weak self] in self?.coordinator.setInterval(for: $0, minutes: $1) },
             onLogin: { [weak self] in self?.login($0) },
+            onCancelLogin: { [weak self] in self?.cancelLogin($0) },
+            onOpenLoginInTerminal: { [weak self] in self?.openLoginInTerminal($0) },
             onSetUsageDisplay: { [weak self] in self?.coordinator.setUsageDisplay($0) },
             onSetMenuBarStyle: { [weak self] in self?.coordinator.setMenuBarStyle($0) },
             onSetServiceEnabled: { [weak self] in self?.coordinator.setService($0, enabled: $1) },
@@ -542,7 +661,7 @@ import SwiftUI
         willTerminateObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.loginLauncher.cancelAll() }
+            MainActor.assumeIsolated { self?.coordinator.cancelAllLogins() }
         }
     }
 
@@ -565,11 +684,19 @@ import SwiftUI
     }
 
     private func login(_ service: Service) {
-        popover.performClose(nil)
-        let started = loginLauncher.start(service) { [weak self] succeeded in
-            if succeeded { self?.coordinator.refreshService(service) }
+        if coordinator.startLogin(service).closesPopover {
+            popover.performClose(nil)
         }
-        if !started { NSSound.beep() }
+    }
+
+    private func cancelLogin(_ service: Service) {
+        coordinator.cancelLogin(service)
+    }
+
+    private func openLoginInTerminal(_ service: Service) {
+        if coordinator.openLoginInTerminal(service).closesPopover {
+            popover.performClose(nil)
+        }
     }
 
     private func updateStatusImage() {

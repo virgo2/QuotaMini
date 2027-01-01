@@ -19,7 +19,8 @@ macOS 메뉴바 한 칸에 **Codex**, **Claude Code**, **Antigravity**의 **5시
 - 메뉴바 항목 하나에 서비스별 로고와 남은 %(또는 사용량 %). `?`는 다시 로그인 필요, `-`는 조회 실패, `…`는 조회 전.
 - 팝오버의 `메뉴바 표시`(`기본`·`초미니`)로 가로 1줄 모드와 **초미니 모드**(컬러 도트 · 활성 에이전트 1~3개에 맞춰 세로 1~3줄 자동 크기 조절, 3개 기준 약 24pt 폭)를 바로 전환할 수 있습니다.
 - 누르면 팝오버: 초기화까지 남은 시간, `다시 로그인`(터미널 창 없이 각 CLI의 로그인 명령을 백그라운드에서 실행해
-  브라우저 로그인 페이지를 바로 열고, 완료되면 해당 서비스를 자동 새로고침 · 실패 시에만 터미널 폴백),
+  브라우저 로그인 페이지를 바로 열고, 완료되면 해당 서비스를 자동 새로고침 · CLI가 빠르게 오류로 끝나면 터미널로 자동 전환,
+  대기 중에는 `터미널에서 열기`·`취소`, 미완료 시에는 `다시 로그인`·`터미널에서 열기` 제공 · 터미널 로그인은 다음 정기 조회나 수동 새로고침 때 반영),
   `표시할 에이전트` 선택과 개별 자동 갱신 간격 1·2·5분(기본 Codex·Antigravity 2분, Claude 5분),
   로그인 시 자동 실행, 지금 새로고침, 종료, 앱 버전.
 - 팝오버의 `5시간 한도`(`남은 양`·`사용량`) 버튼으로 메뉴바와 팝오버의 %를 함께 바꿀 수 있습니다(기본은 남은 양).
@@ -61,8 +62,8 @@ Claude의 액세스 토큰은 약 8시간만 유효합니다. 이 토큰만 만�
 
 | 서비스 | 로그인 정보(읽기만) | 조회 |
 |---|---|---|
-| Codex | `~/.codex/auth.json`(`CODEX_HOME`이 있으면 그쪽) | `GET https://chatgpt.com/backend-api/wham/usage` |
-| Claude | 키체인 `Claude Code-credentials`, 없으면 `~/.claude/.credentials.json` | `GET https://api.anthropic.com/api/oauth/usage` |
+| Codex | `~/.codex/auth.json`(`CODEX_HOME`이 있으면 그쪽 · 파일 저장 방식) | `GET https://chatgpt.com/backend-api/wham/usage` |
+| Claude | 기본 키체인 `Claude Code-credentials`, 없으면 `~/.claude/.credentials.json`(별도 `CLAUDE_CONFIG_DIR` 미사용) | `GET https://api.anthropic.com/api/oauth/usage` |
 | Antigravity | `agy`가 직접 처리 | `agy usage --json` 실행(Gemini 5시간 창) |
 
 - QuotaMini가 직접 보내는 요청은 위 두 주소로만 가며, 쿠키·캐시를 남기지 않는 일회용 세션을 씁니다.
