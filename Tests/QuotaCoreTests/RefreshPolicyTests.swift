@@ -127,6 +127,30 @@ import Testing
         #expect(LoginCommand.shellQuote("it's") == "'it'\\''s'")
     }
 
+    @Test func cleanEnvironmentStripsRemoteVarsAndEnsuresStandardPath() {
+        let dirty: [String: String] = [
+            "SSH_CONNECTION": "1.2.3.4 5555 5.6.7.8 22",
+            "SSH_CLIENT": "1.2.3.4 5555 22",
+            "SSH_TTY": "/dev/ttys001",
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "true",
+            "BROWSER": "/fake/browser",
+            "HOME": "/tmp/example-home",
+            "PATH": "/custom/bin",
+        ]
+        let clean = LoginCommand.cleanEnvironment(from: dirty, home: "/tmp/example-home")
+        #expect(clean["SSH_CONNECTION"] == nil)
+        #expect(clean["SSH_CLIENT"] == nil)
+        #expect(clean["SSH_TTY"] == nil)
+        #expect(clean["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == nil)
+        #expect(clean["BROWSER"] == nil)
+        #expect(clean["HOME"] == "/tmp/example-home")
+        let pathParts = (clean["PATH"] ?? "").split(separator: ":").map(String.init)
+        #expect(pathParts.first == "/custom/bin")
+        #expect(pathParts.contains("/usr/bin"))
+        #expect(pathParts.contains("/opt/homebrew/bin"))
+        #expect(pathParts.contains("/tmp/example-home/.local/bin"))
+    }
+
     /// 공백·작은따옴표·$가 든 경로의 가짜 CLI로 스크립트를 실제로 돌려, 그대로 한 번 실행되는지 본다.
     @Test func scriptRunsExecutableWithArguments() async throws {
         let dir = FileManager.default.temporaryDirectory

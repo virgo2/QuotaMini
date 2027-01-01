@@ -1708,9 +1708,124 @@ import Testing
 }
 
 @MainActor @Suite struct LoginLauncherTests {
+    private func makeScript(_ body: String) throws -> (dir: URL, script: URL) {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("QuotaMini-launcher-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let script = dir.appendingPathComponent("fake-cli")
+        try Data("#!/bin/sh\n\(body)\n".utf8).write(to: script)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+        return (dir, script)
+    }
+
     @Test func resolvesTerminalApplication() {
         let url = LoginLauncher.terminalApplicationURL()
         #expect(url != nil)
         #expect(url?.lastPathComponent == "Terminal.app")
+    }
+
+    /// 백그라운드 CLI 로그인이 성공(종료 코드 0)하면 터미널을 열지 않고 완료 콜백을 호출한다.
+    @Test func backgroundLoginSucceedsWithoutOpeningTerminalAndKeepsStdinOpen() async throws {
+        let (dir, script) = try makeScript("""
+            # stdin이 즉시 EOF로 닫혀 있지 않은지 확인(짧게 대기 후 0 종료)
+            if [ -n "$SSH_CONNECTION" ] || [ -n "$BROWSER" ]; then exit 2; fi
+            sleep 0.1
+            exit 0
+            """)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        var fallbackCount = 0
+        var completedResult: Bool?
+        let launcher = LoginLauncher(
+            locate: { _ in script.path },
+            terminalFallback: { _ in fallbackCount += 1; return true },
+            timeout: 5
+        )
+
+        #expect(launcher.start(.claude) { completedResult = $0 })
+        let deadline = Date().addingTimeInterval(3)
+        while completedResult == nil && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(completedResult == true)
+        #expect(fallbackCount == 0, "성공 시 터미널 폴백을 열지 않아야 함")
+    }
+
+    /// CLI가 빠르게 0이 아닌 종료 코드로 실패하면 자동으로 터미널 폴백을 실행한다.
+    @Test func quickFailureFallsBackToTerminal() async throws {
+        let (dir, script) = try makeScript("exit 1")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        var fallbackServices: [Service] = []
+        var completedResult: Bool?
+        let launcher = LoginLauncher(
+            locate: { _ in script.path },
+            terminalFallback: { fallbackServices.append($0); return true },
+            timeout: 5,
+            quickFailureThreshold: 10
+        )
+
+        #expect(launcher.start(.antigravity) { completedResult = $0 })
+        let deadline = Date().addingTimeInterval(3)
+        while completedResult == nil && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(completedResult == false)
+        #expect(fallbackServices == [.antigravity])
+    }
+
+    /// 로그인 제한 시간을 넘기면 터미널을 열지 않고 프로세스를 정리한다.
+    @Test func timeoutTerminatesProcessWithoutTerminalFallback() async throws {
+        let (dir, script) = try makeScript("sleep 30")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        var fallbackCount = 0
+        var completedResult: Bool?
+        let launcher = LoginLauncher(
+            locate: { _ in script.path },
+            terminalFallback: { _ in fallbackCount += 1; return true },
+            timeout: 0.2,
+            killGrace: 0.1
+        )
+
+        #expect(launcher.start(.codex) { completedResult = $0 })
+        let deadline = Date().addingTimeInterval(3)
+        while completedResult == nil && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(completedResult == false)
+        #expect(fallbackCount == 0)
+    }
+
+    /// 같은 서비스의 다시 로그인을 거듭 눌러도 이전 프로세스를 정리하고 새 시도를 정상 완료한다.
+    @Test func restartingSameServiceReplacesPriorAttempt() async throws {
+        let (dir, slowScript) = try makeScript("sleep 30")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fastScript = dir.appendingPathComponent("fast-cli")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: fastScript)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fastScript.path)
+
+        var useFast = false
+        var firstCompleted: Bool?
+        var secondCompleted: Bool?
+        let launcher = LoginLauncher(
+            locate: { _ in useFast ? fastScript.path : slowScript.path },
+            terminalFallback: { _ in false },
+            timeout: 5,
+            killGrace: 0.1
+        )
+
+        #expect(launcher.start(.claude) { firstCompleted = $0 })
+        try await Task.sleep(for: .milliseconds(50))
+        useFast = true
+        #expect(launcher.start(.claude) { secondCompleted = $0 })
+
+        let deadline = Date().addingTimeInterval(3)
+        while secondCompleted == nil && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(firstCompleted == nil, "교체된 이전 시도는 완료 콜백을 호출하지 않음")
+        #expect(secondCompleted == true)
+        launcher.cancelAll()
     }
 }

@@ -96,6 +96,12 @@ import SwiftUI
         refresh(services: model.enabledServices, updatesLastUpdated: true, cancelsWake: true)
     }
 
+    /// 브라우저 로그인 완료 직후 해당 서비스만 즉시 다시 조회해 `?`를 최신 %로 갱신한다.
+    func refreshService(_ service: Service) {
+        guard model.enabledServices.contains(service) else { return }
+        refresh(services: [service], updatesLastUpdated: true)
+    }
+
     /// 정기 자동 갱신 시 호출: 기한이 지난 직전 값을 `-`로 바꾸고, 주기가 도달했고 429 백오프가 지난 활성 서비스만 조회한다.
     func refreshDueServices() {
         let current = now()
@@ -479,6 +485,8 @@ import SwiftUI
     private let popover = NSPopover()
     private var coordinator: RefreshCoordinator!
     private let launchAtLogin = LaunchAtLogin()
+    private let loginLauncher = LoginLauncher()
+    private nonisolated(unsafe) var willTerminateObserver: NSObjectProtocol?
     /// 팝오버가 열린 동안 바깥 클릭·Esc·앱 비활성화·Space 전환을 감지해 닫는다.
     /// 메뉴바 앱은 팝오버를 열어도 활성 앱이 되지 못할 때가 있고, 반대로 팝오버 안을 눌러 활성 앱이 된 뒤
     /// 메뉴바 항목을 다시 누르면 `.transient`가 비활성화 시점에 먼저 닫아 `togglePopover`가 다시 여는 문제가 있어
@@ -531,6 +539,15 @@ import SwiftUI
         popover.contentViewController = hosting
 
         coordinator.start()
+        willTerminateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.loginLauncher.cancelAll() }
+        }
+    }
+
+    deinit {
+        if let willTerminateObserver { NotificationCenter.default.removeObserver(willTerminateObserver) }
     }
 
     /// 현재 활성화된 서비스를 다시 조회한다. 조회 중에 또 불러도 조회는 한 번만 일어난다(`QuotaRefresher`).
@@ -549,7 +566,10 @@ import SwiftUI
 
     private func login(_ service: Service) {
         popover.performClose(nil)
-        if !LoginLauncher.open(service) { NSSound.beep() }
+        let started = loginLauncher.start(service) { [weak self] succeeded in
+            if succeeded { self?.coordinator.refreshService(service) }
+        }
+        if !started { NSSound.beep() }
     }
 
     private func updateStatusImage() {

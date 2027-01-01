@@ -24,7 +24,26 @@ public enum LoginCommand {
         Shell.locate(toolName(for: service))
     }
 
-    /// 터미널에서 실행할 스크립트(`.command`). 경로·인자는 작은따옴표로 감싼다.
+    /// CLI를 원격 SSH·헤드리스·파일저장 모드로 오인하게 만드는 환경 변수를 제거하고 표준 PATH를 보강한다.
+    public static func cleanEnvironment(
+        from base: [String: String] = ProcessInfo.processInfo.environment,
+        home: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) -> [String: String] {
+        var env = base
+        for key in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "BROWSER"] {
+            env.removeValue(forKey: key)
+        }
+        let required = ["\(home)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+        let existing = (env["PATH"] ?? "").split(separator: ":").map(String.init)
+        var merged: [String] = []
+        for dir in existing + required where !dir.isEmpty && !merged.contains(dir) {
+            merged.append(dir)
+        }
+        env["PATH"] = merged.joined(separator: ":")
+        return env
+    }
+
+    /// 터미널 폴백에서 실행할 스크립트(`.command`). 경로·인자는 작은따옴표로 감싼다.
     public static func script(for service: Service, executable: String) -> String {
         script(for: service, executable: executable, bundle: CoreL10n.defaultBundle)
     }
@@ -38,6 +57,7 @@ public enum LoginCommand {
         return """
         #!/bin/zsh
         # \(comment)
+        unset SSH_CONNECTION SSH_CLIENT SSH_TTY AGY_CLI_FORCE_FILE_TOKEN_STORAGE BROWSER
         echo \(shellQuote(start))
         \(command)
         echo
