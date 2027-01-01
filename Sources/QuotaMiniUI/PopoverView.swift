@@ -10,6 +10,8 @@ import SwiftUI
     public var enabledServices: [Service] = ServicePreferences.defaultServices
     /// 메뉴바·팝오버의 %를 남은 양과 사용량 중 무엇으로 보일지.
     public var usageDisplay = UsageDisplay.remaining
+    /// 메뉴바 아이콘 표시 방식(기본 가로 1줄 또는 초미니 스택).
+    public var menuBarStyle = MenuBarStyle.standard
     public var lastUpdated: Date?
     public var isRefreshing = false
     /// 서비스별 자동 갱신 간격(분). 기본: Codex 2 · Claude 5 · Antigravity 2.
@@ -29,14 +31,16 @@ import SwiftUI
     }
 }
 
-/// 클릭하면 뜨는 작은 창: 활성 서비스별 남은 양·초기화까지 남은 시간, 재승인, 남은 양·사용량 전환, 표시 선택, 서비스별 자동 갱신 간격, 로그인 자동 실행, 새로고침·종료, 앱 버전.
+/// 클릭하면 뜨는 작은 창: 활성 서비스별 남은 양·초기화까지 남은 시간, 재승인, 남은 양·사용량 전환, 표시 선택, 메뉴바 표시 방식, 서비스별 자동 갱신 간격, 로그인 자동 실행, 새로고침·종료, 앱 버전.
 struct PopoverView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let model: QuotaModel
     let onRefresh: () -> Void
     let onQuit: () -> Void
     var onSetInterval: (Service, Int) -> Void = { _, _ in }
     var onLogin: (Service) -> Void = { _ in }
     var onSetUsageDisplay: (UsageDisplay) -> Void = { _ in }
+    var onSetMenuBarStyle: (MenuBarStyle) -> Void = { _ in }
     var onSetServiceEnabled: (Service, Bool) -> Void = { _, _ in }
     var onSetLaunchAtLogin: (Bool) -> Void = { _ in }
     var onOpenLoginItemSettings: () -> Void = {}
@@ -65,6 +69,11 @@ struct PopoverView: View {
                             serviceChip(service)
                         }
                     }
+                    Text(UIL10n.string("popover.menubar_style"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 2)
+                    menuBarStyleControl
                     Text(UIL10n.string("popover.auto_refresh_minutes"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -199,6 +208,78 @@ struct PopoverView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("usageDisplay")
+    }
+
+    /// 메뉴바 표시 방식(기본 가로 1줄 ↔ 초미니 3색 도트 스택) 전환. 도식 아이콘으로 모양을 바로 보여 준다.
+    private var menuBarStyleControl: some View {
+        segments {
+            ForEach(MenuBarStyle.allCases, id: \.self) { style in
+                menuBarStyleSegment(style)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("menuBarStyle")
+    }
+
+    private func menuBarStyleSegment(_ style: MenuBarStyle) -> some View {
+        let isSelected = model.menuBarStyle == style
+        let activeTint = Color(nsColor: .controlAccentColor)
+        let title = switch style {
+        case .standard: UIL10n.string("popover.menubar_style.standard")
+        case .compact: UIL10n.string("popover.menubar_style.compact")
+        }
+        let isDark = colorScheme == .dark
+        return Button {
+            onSetMenuBarStyle(style)
+        } label: {
+            HStack(spacing: 5) {
+                switch style {
+                case .standard:
+                    HStack(spacing: 2) {
+                        ForEach(0..<3, id: \.self) { _ in
+                            RoundedRectangle(cornerRadius: 1, style: .continuous)
+                                .fill(Color.secondary.opacity(isSelected ? 0.85 : 0.6))
+                                .frame(width: 5, height: 3)
+                        }
+                    }
+                    .accessibilityHidden(true)
+                case .compact:
+                    VStack(spacing: 1.5) {
+                        ForEach(Service.allCases, id: \.self) { service in
+                            Circle()
+                                .fill(Color(nsColor: StatusBarRenderer.compactBrandColor(for: service, isDark: isDark)))
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(
+                                            isDark ? Color.white.opacity(0.28) : Color.black.opacity(0.18),
+                                            lineWidth: 0.4
+                                        )
+                                )
+                                .frame(width: 3.5, height: 3.5)
+                        }
+                    }
+                    .accessibilityHidden(true)
+                }
+                Text(title)
+                    .font(.caption)
+                    .fontWeight(isSelected ? .semibold : .regular)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+            .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+            .background(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(isSelected ? activeTint.opacity(0.22) : Color.clear)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .strokeBorder(isSelected ? activeTint.opacity(0.45) : Color.clear, lineWidth: 0.75)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("menuBarStyle-\(style.rawValue)")
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
 
     private func intervalControl(_ service: Service) -> some View {

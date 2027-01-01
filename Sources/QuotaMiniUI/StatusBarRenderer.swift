@@ -1,8 +1,10 @@
 import AppKit
+import CoreText
 import QuotaCore
 
-/// 메뉴바 항목 하나에 들어갈 그림을 만든다: [로고] 2%  [로고] 70%  [로고] 48%
-/// 단색 템플릿 이미지라 다크/라이트 모드에서 시스템이 색을 자동으로 바꾼다.
+/// 메뉴바 항목 하나에 들어갈 그림을 만든다.
+/// - 기본(`standard`): [로고] 2%  [로고] 70%  [로고] 48% (단색 템플릿 이미지)
+/// - 초미니(`compact`, C08-D): 고대비 링 도트 + 숫자 1~3줄 스택 (라이트/다크 자동 대응)
 public enum StatusBarRenderer {
     /// 로고 틀 크기. SVG 안쪽 여백(약 10%)을 빼면 보이는 로고 높이는 약 12.5pt(캡처와 같음).
     public static let iconSize: CGFloat = 15
@@ -103,8 +105,157 @@ public enum StatusBarRenderer {
         )
     }
 
-    /// 메뉴바에 넣을 템플릿 이미지. 그리기는 화면 배율에 맞춰 표시할 때마다 일어나 레티나에서도 선명하다.
-    @MainActor public static func image(for items: [Item], height: CGFloat) -> NSImage {
+    public struct CompactLayout: Equatable {
+        public struct Row: Equatable {
+            public let service: Service
+            public let label: String
+            public let dotRect: CGRect
+            public let centerY: CGFloat
+            public let textMinX: CGFloat
+            public let textMaxX: CGFloat
+        }
+        public let size: CGSize
+        public let rows: [Row]
+        public let fontSize: CGFloat
+        public let fontWeight: NSFont.Weight
+        public let haloOutset: CGFloat
+        public let rightAlignText: Bool
+    }
+
+    /// 초미니 모드에서 행 수에 따라 표시할 문자열을 만든다.
+    /// 1줄은 `%`를 유지하고, 2~3줄은 공간 확보를 위해 숫자 끝의 `%`만 떼어 낸다(`?`·`-`·`…`는 그대로).
+    public static func compactLabel(for label: String, rowCount: Int) -> String {
+        if rowCount <= 1 { return label }
+        return label.hasSuffix("%") ? String(label.dropLast()) : label
+    }
+
+    /// 초미니(C08-D) 모드에서 서비스별 고대비 브랜드 색상을 반환한다.
+    public static func compactBrandColor(for service: Service, isDark: Bool) -> NSColor {
+        switch service {
+        case .codex:
+            return isDark
+                ? NSColor(srgbRed: 0.36, green: 0.98, blue: 0.72, alpha: 1.0)
+                : NSColor(srgbRed: 0.02, green: 0.54, blue: 0.38, alpha: 1.0)
+        case .claude:
+            return isDark
+                ? NSColor(srgbRed: 1.00, green: 0.55, blue: 0.36, alpha: 1.0)
+                : NSColor(srgbRed: 0.84, green: 0.33, blue: 0.16, alpha: 1.0)
+        case .antigravity:
+            return isDark
+                ? NSColor(srgbRed: 0.44, green: 0.76, blue: 1.00, alpha: 1.0)
+                : NSColor(srgbRed: 0.12, green: 0.42, blue: 0.94, alpha: 1.0)
+        }
+    }
+
+    /// 초미니(C08-D) 레이아웃: 활성 에이전트 수(1·2·3)에 따라 도트와 글자 크기를 비례 조정한다.
+    public static func compactLayout(for items: [Item], height: CGFloat) -> CompactLayout {
+        let count = items.count
+        guard count > 0 else {
+            return CompactLayout(
+                size: CGSize(width: 0, height: height),
+                rows: [],
+                fontSize: 13.0,
+                fontWeight: .medium,
+                haloOutset: 0.75,
+                rightAlignText: false
+            )
+        }
+
+        let haloOutset: CGFloat = 0.75
+        let dotX: CGFloat = 1.25
+        let trailingPad: CGFloat = 0.5
+
+        let canvasHeight: CGFloat
+        let stackHeight: CGFloat
+        let dotDiameter: CGFloat
+        let dotToText: CGFloat
+        let fontSize: CGFloat
+        let fontWeight: NSFont.Weight
+        let minSample: String
+        let rightAlign: Bool
+
+        switch count {
+        case 1:
+            canvasHeight = max(height, 22)
+            stackHeight = canvasHeight
+            dotDiameter = 7.2
+            dotToText = 2.8
+            fontSize = 13.0
+            fontWeight = .medium
+            minSample = "00%"
+            rightAlign = false
+        case 2:
+            canvasHeight = max(height, 22)
+            stackHeight = 21.0
+            dotDiameter = 5.8
+            dotToText = 2.2
+            fontSize = 10.5
+            fontWeight = .semibold
+            minSample = "00"
+            rightAlign = true
+        default:
+            canvasHeight = max(height, 24)
+            stackHeight = 24.0
+            dotDiameter = 4.8
+            dotToText = 2.0
+            fontSize = 8.0
+            fontWeight = .semibold
+            minSample = "00"
+            rightAlign = true
+        }
+
+        let font = NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: fontWeight)
+        let labels = items.map { compactLabel(for: $0.label, rowCount: count) }
+        let minTextW = ceil(coreTextWidth(minSample, font: font))
+        let maxTextW = labels.reduce(minTextW) { max($0, ceil(coreTextWidth($1, font: font))) }
+
+        let textMinX = dotX + dotDiameter + haloOutset + dotToText
+        let totalWidth = ceil(textMinX + maxTextW + trailingPad)
+        let textMaxX = totalWidth - trailingPad
+
+        let rowStep = stackHeight / CGFloat(count)
+        let topY = (canvasHeight + stackHeight) / 2.0
+        var rows: [CompactLayout.Row] = []
+        rows.reserveCapacity(count)
+
+        for (i, item) in items.enumerated() {
+            let cy = count == 1 ? canvasHeight / 2.0 : topY - rowStep * (CGFloat(i) + 0.5)
+            let dotRect = CGRect(x: dotX, y: cy - dotDiameter / 2.0, width: dotDiameter, height: dotDiameter)
+            rows.append(.init(
+                service: item.service,
+                label: labels[i],
+                dotRect: dotRect,
+                centerY: cy,
+                textMinX: textMinX,
+                textMaxX: textMaxX
+            ))
+        }
+
+        return CompactLayout(
+            size: CGSize(width: totalWidth, height: canvasHeight),
+            rows: rows,
+            fontSize: fontSize,
+            fontWeight: fontWeight,
+            haloOutset: haloOutset,
+            rightAlignText: rightAlign
+        )
+    }
+
+    /// 메뉴바에 넣을 이미지. 기본 모드는 단색 템플릿 이미지, 초미니(C08-D) 모드는 표시 시점의 라이트/다크 외관에 맞춰 실시간 그린다.
+    @MainActor public static func image(
+        for items: [Item],
+        style: MenuBarStyle = .standard,
+        height: CGFloat
+    ) -> NSImage {
+        switch style {
+        case .standard:
+            return standardImage(for: items, height: height)
+        case .compact:
+            return compactImage(for: items, height: height)
+        }
+    }
+
+    @MainActor private static func standardImage(for items: [Item], height: CGFloat) -> NSImage {
         let layout = layout(for: items, height: height)
         let icons = Dictionary(uniqueKeysWithValues: Service.allCases.map { ($0, ServiceIcons.image(for: $0)) })
         let attrs = textAttributes()
@@ -118,6 +269,89 @@ public enum StatusBarRenderer {
         image.isTemplate = true
         image.accessibilityDescription = accessibilityText(for: items)
         return image
+    }
+
+    @MainActor private static func compactImage(for items: [Item], height: CGFloat) -> NSImage {
+        let layout = compactLayout(for: items, height: height)
+        let font = NSFont.monospacedDigitSystemFont(ofSize: layout.fontSize, weight: layout.fontWeight)
+        let image = NSImage(size: layout.size, flipped: false) { _ in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            let isDark = isDarkMenuBarAppearance(NSAppearance.currentDrawing())
+            let textColor = isDark
+                ? NSColor(white: 1.0, alpha: 0.95)
+                : NSColor(white: 0.08, alpha: 0.88)
+            let haloColor = isDark
+                ? NSColor(white: 0.0, alpha: 0.38)
+                : NSColor(white: 1.0, alpha: 0.85)
+            let innerStrokeColor = isDark
+                ? NSColor(white: 1.0, alpha: 0.35)
+                : NSColor(white: 0.0, alpha: 0.18)
+
+            for row in layout.rows {
+                ctx.saveGState()
+                let haloRect = row.dotRect.insetBy(dx: -layout.haloOutset, dy: -layout.haloOutset)
+                ctx.setFillColor(haloColor.cgColor)
+                ctx.fillEllipse(in: haloRect)
+
+                ctx.setFillColor(compactBrandColor(for: row.service, isDark: isDark).cgColor)
+                ctx.fillEllipse(in: row.dotRect)
+
+                ctx.setStrokeColor(innerStrokeColor.cgColor)
+                ctx.setLineWidth(isDark ? 0.5 : 0.4)
+                ctx.strokeEllipse(in: row.dotRect.insetBy(dx: 0.25, dy: 0.25))
+                ctx.restoreGState()
+
+                drawCoreText(
+                    row.label,
+                    in: ctx,
+                    minX: row.textMinX,
+                    maxX: row.textMaxX,
+                    centerY: row.centerY,
+                    font: font,
+                    color: textColor,
+                    rightAligned: layout.rightAlignText
+                )
+            }
+            return true
+        }
+        image.isTemplate = false
+        image.accessibilityDescription = accessibilityText(for: items)
+        return image
+    }
+
+    static func isDarkMenuBarAppearance(_ appearance: NSAppearance) -> Bool {
+        guard let match = appearance.bestMatch(from: [.darkAqua, .vibrantDark, .aqua, .vibrantLight]) else {
+            return false
+        }
+        return match == .darkAqua || match == .vibrantDark
+    }
+
+    private static func coreTextWidth(_ text: String, font: NSFont) -> CGFloat {
+        let attrStr = NSAttributedString(string: text, attributes: [.font: font])
+        let line = CTLineCreateWithAttributedString(attrStr)
+        return CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+    }
+
+    private static func drawCoreText(
+        _ text: String,
+        in ctx: CGContext,
+        minX: CGFloat,
+        maxX: CGFloat,
+        centerY: CGFloat,
+        font: NSFont,
+        color: NSColor,
+        rightAligned: Bool
+    ) {
+        let attrStr = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color])
+        let line = CTLineCreateWithAttributedString(attrStr)
+        let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+        let x = rightAligned ? (maxX - width) : minX
+        let baselineY = centerY - font.capHeight / 2.0
+        ctx.saveGState()
+        ctx.textMatrix = .identity
+        ctx.textPosition = CGPoint(x: x, y: baselineY)
+        CTLineDraw(line, ctx)
+        ctx.restoreGState()
     }
 
     /// 메뉴바에는 숫자만 있으므로, 남은 양인지 사용량인지는 마우스를 올렸을 때의 설명과 VoiceOver로 알려 준다.

@@ -350,10 +350,123 @@ import Testing
             QuotaReading(service: .codex, status: .ok(remainingPercent: 64, resetsAt: Date().addingTimeInterval(3600))),
         ]
         for subset: [Service] in [[.codex], [.codex, .claude], Service.allCases] {
-            let data = try #require(
-                PreviewRenderer.popoverPNG(readings: readings, enabledServices: subset, lastUpdated: Date())
-            )
-            #expect(!data.isEmpty)
+            for style in MenuBarStyle.allCases {
+                let data = try #require(
+                    PreviewRenderer.popoverPNG(
+                        readings: readings,
+                        enabledServices: subset,
+                        menuBarStyle: style,
+                        lastUpdated: Date()
+                    )
+                )
+                #expect(!data.isEmpty)
+            }
         }
+    }
+
+    @Test func compactLayoutScalesRowsAndShrinksWidthForOneTwoThreeServices() {
+        let one = [StatusBarRenderer.Item(service: .claude, label: "84%")]
+        let two = [
+            StatusBarRenderer.Item(service: .codex, label: "100%"),
+            StatusBarRenderer.Item(service: .claude, label: "84%"),
+        ]
+        let three = [
+            StatusBarRenderer.Item(service: .codex, label: "100%"),
+            StatusBarRenderer.Item(service: .claude, label: "84%"),
+            StatusBarRenderer.Item(service: .antigravity, label: "86%"),
+        ]
+
+        let l1 = StatusBarRenderer.compactLayout(for: one, height: 22)
+        let l2 = StatusBarRenderer.compactLayout(for: two, height: 22)
+        let l3 = StatusBarRenderer.compactLayout(for: three, height: 22)
+        let standard3 = StatusBarRenderer.layout(for: three, height: 22)
+
+        #expect(l1.rows.count == 1 && l1.rows[0].label == "84%")
+        #expect(l1.size.height == 22 && l1.fontSize == 13.0 && !l1.rightAlignText)
+
+        #expect(l2.rows.count == 2 && l2.rows.map(\.label) == ["100", "84"])
+        #expect(l2.size.height == 22 && l2.fontSize == 10.5 && l2.rightAlignText)
+        #expect(l2.rows[0].centerY > l2.rows[1].centerY, "첫 번째 서비스가 위쪽 행이어야 함")
+
+        #expect(l3.rows.count == 3 && l3.rows.map(\.label) == ["100", "84", "86"])
+        #expect(l3.size.height == 24 && l3.fontSize == 8.0 && l3.rightAlignText)
+        #expect(l3.rows[0].centerY > l3.rows[1].centerY && l3.rows[1].centerY > l3.rows[2].centerY)
+
+        // 초미니 3줄은 기존 가로 1줄 폭 대비 대폭 줄어든다(1모델 폭 51pt 이내).
+        #expect(l3.size.width < 30 && l3.size.width < standard3.size.width * 0.25)
+        // 모든 행의 도트 외곽 링이 캔버스 세로 범위 안에 들어간다.
+        for layout in [l1, l2, l3] {
+            for row in layout.rows {
+                let halo = row.dotRect.insetBy(dx: -layout.haloOutset, dy: -layout.haloOutset)
+                #expect(halo.minY >= 0 && halo.maxY <= layout.size.height)
+                #expect(halo.minX >= 0 && halo.maxX < row.textMinX)
+            }
+        }
+    }
+
+    @Test func compactLayoutKeepsShortLabelsStableAndExpandsFor100() {
+        func compactWidth(_ labels: [String]) -> CGFloat {
+            let items = zip(Service.allCases, labels).map { StatusBarRenderer.Item(service: $0, label: $1) }
+            return StatusBarRenderer.compactLayout(for: items, height: 22).size.width
+        }
+
+        // 3줄: 두 자리·한 자리·특수 기호는 같은 폭 유지, 100만 한 자리만큼 넓어짐
+        let twoDigit3 = compactWidth(["84%", "86%", "64%"])
+        #expect(compactWidth(["9%", "?", "-"]) == twoDigit3)
+        #expect(compactWidth(["…", "…", "…"]) == twoDigit3)
+        let with100 = compactWidth(["100%", "84%", "86%"])
+        #expect(with100 > twoDigit3 && with100 <= 27)
+
+        // 1줄: 84%·9%·? 모두 동일 폭, 100%만 확장되어 도트와 겹치지 않음
+        let one84 = StatusBarRenderer.compactLayout(for: [.init(service: .codex, label: "84%")], height: 22)
+        let oneQ = StatusBarRenderer.compactLayout(for: [.init(service: .codex, label: "?")], height: 22)
+        let one100 = StatusBarRenderer.compactLayout(for: [.init(service: .codex, label: "100%")], height: 22)
+        #expect(one84.size.width == oneQ.size.width)
+        #expect(one100.size.width > one84.size.width)
+        #expect(one100.rows[0].label == "100%")
+        #expect(oneQ.rows[0].label == "?")
+
+        // 빈 목록 방어
+        let empty = StatusBarRenderer.compactLayout(for: [], height: 22)
+        #expect(empty.rows.isEmpty && empty.size.width == 0)
+    }
+
+    @MainActor @Test func compactImageIsNonTemplateAndRendersLightAndDarkBands() throws {
+        let items = [
+            StatusBarRenderer.Item(service: .codex, label: "100%"),
+            StatusBarRenderer.Item(service: .claude, label: "84%"),
+            StatusBarRenderer.Item(service: .antigravity, label: "86%"),
+        ]
+        let image = StatusBarRenderer.image(for: items, style: .compact, height: 22)
+        #expect(!image.isTemplate)
+        #expect(image.size.height == 24)
+        #expect(image.accessibilityDescription == "Codex 100%, Claude 84%, Antigravity 86%")
+
+        // 다크·라이트 외관 판별 검증
+        #expect(StatusBarRenderer.isDarkMenuBarAppearance(try #require(NSAppearance(named: .darkAqua))))
+        #expect(StatusBarRenderer.isDarkMenuBarAppearance(try #require(NSAppearance(named: .vibrantDark))))
+        #expect(!StatusBarRenderer.isDarkMenuBarAppearance(try #require(NSAppearance(named: .aqua))))
+        #expect(!StatusBarRenderer.isDarkMenuBarAppearance(try #require(NSAppearance(named: .vibrantLight))))
+
+        // PreviewRenderer에서 라이트·다크 양쪽 밴드 정상 렌더링(1·2·3개)
+        for subset in [Array(items.prefix(1)), Array(items.prefix(2)), items] {
+            let data = try #require(PreviewRenderer.png(for: subset, style: .compact, height: 24))
+            let rep = try #require(NSBitmapImageRep(data: data))
+            #expect(rep.pixelsHigh == 24 * 2 * 2)
+        }
+    }
+
+    @Test func popoverAnchorRectCentersHorizontallyOnDrawnImage() {
+        let bounds = CGRect(x: 0, y: 0, width: 37, height: 24)
+        // 버튼 안 이미지가 좌우 비대칭 여백을 가지더라도 실제 그려진 이미지 정중앙을 기준으로 삼는다.
+        let imageRect = CGRect(x: 8, y: 0, width: 25, height: 24)
+        let anchor = AppController.popoverAnchorRect(buttonBounds: bounds, imageRect: imageRect)
+        #expect(anchor == CGRect(x: 8, y: 0, width: 25, height: 24))
+        #expect(anchor.midX == imageRect.midX)
+
+        // 이미지 영역이 없거나 버튼 범위를 벗어나면 안전하게 buttonBounds로 폴백한다.
+        #expect(AppController.popoverAnchorRect(buttonBounds: bounds, imageRect: nil) == bounds)
+        #expect(AppController.popoverAnchorRect(buttonBounds: bounds, imageRect: .zero) == bounds)
+        #expect(AppController.popoverAnchorRect(buttonBounds: bounds, imageRect: CGRect(x: -4, y: 0, width: 45, height: 24)) == bounds)
     }
 }

@@ -78,6 +78,7 @@ import SwiftUI
             defaults.object(forKey: ServicePreferences.defaultsKey)
         )
         model.usageDisplay = UsageDisplay.sanitized(defaults.object(forKey: UsageDisplay.defaultsKey))
+        model.menuBarStyle = MenuBarStyle.sanitized(defaults.object(forKey: MenuBarStyle.defaultsKey))
     }
 
     func start() {
@@ -421,6 +422,14 @@ import SwiftUI
         onModelChange()
     }
 
+    /// 메뉴바 아이콘 표시 방식(기본·초미니)을 바꾼다. 표시만 바꾸므로 다시 조회하지 않는다.
+    func setMenuBarStyle(_ style: MenuBarStyle) {
+        guard style != model.menuBarStyle else { return }
+        model.menuBarStyle = style
+        defaults.set(style.rawValue, forKey: MenuBarStyle.defaultsKey)
+        onModelChange()
+    }
+
     /// 서비스 표시를 켜거나 끈다(최소 1개 유지). 끈 서비스는 즉시 숨기고, 새로 켠 서비스는 즉시 `…`로 표시한 뒤 조회한다.
     /// 단, 429 백오프 중인 서비스를 다시 켜면 조회하지 않고(요청 제한 연장 방지) 끄기 전 표시를 되살린다.
     func setService(_ service: Service, enabled: Bool) {
@@ -478,6 +487,8 @@ import SwiftUI
     private var escapeKeyMonitor: Any?
     private var resignActiveObserver: NSObjectProtocol?
     private var spaceChangeObserver: NSObjectProtocol?
+    private var statusWindowMoveObserver: NSObjectProtocol?
+    private var statusWindowResizeObserver: NSObjectProtocol?
     /// 전역 감시가 우리 메뉴바 항목의 일반 좌클릭을 건너뛴 시각(초).
     /// 버튼 동작 전에 마우스를 떼거나 커서를 옮겨도 같은 클릭으로 창이 닫혔다가 다시 열리지 않게 한다.
     private var lastStatusItemMouseDownUptime: TimeInterval?
@@ -510,6 +521,7 @@ import SwiftUI
             onSetInterval: { [weak self] in self?.coordinator.setInterval(for: $0, minutes: $1) },
             onLogin: { [weak self] in self?.login($0) },
             onSetUsageDisplay: { [weak self] in self?.coordinator.setUsageDisplay($0) },
+            onSetMenuBarStyle: { [weak self] in self?.coordinator.setMenuBarStyle($0) },
             onSetServiceEnabled: { [weak self] in self?.coordinator.setService($0, enabled: $1) },
             onSetLaunchAtLogin: { [weak self] in self?.setLaunchAtLogin($0) },
             onOpenLoginItemSettings: { [weak self] in self?.openLoginItemSettings() },
@@ -549,8 +561,18 @@ import SwiftUI
         )
         let toolTip = StatusBarRenderer.toolTip(for: coordinator.model.usageDisplay)
         button.toolTip = toolTip
-        button.image = StatusBarRenderer.image(for: items, height: NSStatusBar.system.thickness)
+        button.image = StatusBarRenderer.image(
+            for: items,
+            style: coordinator.model.menuBarStyle,
+            height: NSStatusBar.system.thickness
+        )
         button.setAccessibilityLabel("\(toolTip): \(StatusBarRenderer.accessibilityText(for: items))")
+        if popover.isShown {
+            // 기본↔초미니 전환이나 에이전트 증감으로 버튼 폭이 바뀌면 레이아웃 반영 뒤 팝오버 화살표를 새 중앙에 다시 맞춘다.
+            DispatchQueue.main.async { [weak self] in
+                self?.repositionPopoverIfShown()
+            }
+        }
     }
 
     @objc private func togglePopover(_ sender: Any?) {
@@ -560,9 +582,36 @@ import SwiftUI
         } else if let button = statusItem.button {
             // 시스템 설정에서 바뀌었을 수 있어 열 때마다 다시 읽는다.
             coordinator.model.launchAtLogin = launchAtLogin.presentation()
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            popover.show(relativeTo: popoverAnchorRect(for: button), of: button, preferredEdge: .minY)
             NSApp.activate()
+            // 앱 활성화·첫 SwiftUI 레이아웃으로 메뉴바 창 위치가 미세하게 이동한 경우 다음 런루프에서 정중앙으로 다시 맞춘다.
+            DispatchQueue.main.async { [weak self] in
+                self?.repositionPopoverIfShown()
+            }
         }
+    }
+
+    private func popoverAnchorRect(for button: NSStatusBarButton) -> CGRect {
+        let imageRect = button.cell?.imageRect(forBounds: button.bounds)
+        return Self.popoverAnchorRect(buttonBounds: button.bounds, imageRect: imageRect)
+    }
+
+    private func repositionPopoverIfShown() {
+        guard popover.isShown, let button = statusItem.button else { return }
+        popover.positioningRect = popoverAnchorRect(for: button)
+    }
+
+    /// 팝오버 꼭짓점이 메뉴바 버튼 안 실제 아이콘(특히 좁은 초미니 영역)의 가로 정중앙을 가리키도록 기준 사각형을 계산한다.
+    nonisolated static func popoverAnchorRect(buttonBounds: CGRect, imageRect: CGRect?) -> CGRect {
+        guard let imageRect, !imageRect.isEmpty, buttonBounds.contains(imageRect) else {
+            return buttonBounds
+        }
+        return CGRect(
+            x: imageRect.minX,
+            y: buttonBounds.minY,
+            width: imageRect.width,
+            height: buttonBounds.height
+        )
     }
 
     private func startPopoverMonitors() {
@@ -633,6 +682,22 @@ import SwiftUI
                 MainActor.assumeIsolated { self?.closePopoverIfShown() }
             }
         }
+        if let statusWindow = statusItem.button?.window {
+            if statusWindowMoveObserver == nil {
+                statusWindowMoveObserver = NotificationCenter.default.addObserver(
+                    forName: NSWindow.didMoveNotification, object: statusWindow, queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.repositionPopoverIfShown() }
+                }
+            }
+            if statusWindowResizeObserver == nil {
+                statusWindowResizeObserver = NotificationCenter.default.addObserver(
+                    forName: NSWindow.didResizeNotification, object: statusWindow, queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.repositionPopoverIfShown() }
+                }
+            }
+        }
     }
 
     private func stopPopoverMonitors() {
@@ -644,6 +709,10 @@ import SwiftUI
         resignActiveObserver = nil
         if let spaceChangeObserver { NSWorkspace.shared.notificationCenter.removeObserver(spaceChangeObserver) }
         spaceChangeObserver = nil
+        if let statusWindowMoveObserver { NotificationCenter.default.removeObserver(statusWindowMoveObserver) }
+        statusWindowMoveObserver = nil
+        if let statusWindowResizeObserver { NotificationCenter.default.removeObserver(statusWindowResizeObserver) }
+        statusWindowResizeObserver = nil
         lastStatusItemMouseDownUptime = nil
     }
 
@@ -730,6 +799,7 @@ import SwiftUI
 extension AppController: NSPopoverDelegate {
     public func popoverDidShow(_ notification: Notification) {
         startPopoverMonitors()
+        repositionPopoverIfShown()
     }
 
     public func popoverDidClose(_ notification: Notification) {

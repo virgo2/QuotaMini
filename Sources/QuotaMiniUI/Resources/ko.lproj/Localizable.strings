@@ -4,6 +4,9 @@
 "popover.usage_display.used" = "사용량";
 "popover.show_services" = "표시할 에이전트";
 "popover.keep_one_service" = "최소 1개 서비스는 켜 두어야 합니다";
+"popover.menubar_style" = "메뉴바 표시";
+"popover.menubar_style.standard" = "기본";
+"popover.menubar_style.compact" = "초미니";
 "popover.auto_refresh_minutes" = "자동 갱신 (분)";
 "popover.interval_minutes" = "%d분";
 "popover.launch_at_login" = "로그인 시 자동 실행";

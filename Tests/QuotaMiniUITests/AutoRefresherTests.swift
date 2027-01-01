@@ -703,6 +703,39 @@ import Testing
         #expect(relaunched.model.usageDisplay == .used, "앱을 다시 켜도 유지")
     }
 
+    /// 메뉴바 표시 방식(기본 ↔ 초미니) 전환은 메뉴바를 바로 다시 그리고 저장하되, 새로 조회하지 않는다.
+    @Test func menuBarStyleRedrawsAndPersistsWithoutFetching() async {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let counter = FetchCounter()
+        var modelChanges = 0
+        let refresher = QuotaRefresher { services in
+            await counter.hit(services)
+            return services.map { QuotaReading(service: $0, status: .ok(remainingPercent: 84, resetsAt: nil)) }
+        }
+        let coordinator = RefreshCoordinator(refresher: refresher, defaults: defaults, center: NotificationCenter()) {
+            modelChanges += 1
+        }
+        defer { coordinator.stop() }
+        #expect(coordinator.model.menuBarStyle == .standard, "기본은 가로 1줄")
+
+        coordinator.refresh()
+        await waitUntil { !coordinator.model.isRefreshing }
+        let changesAfterInitial = modelChanges
+
+        coordinator.setMenuBarStyle(.compact)
+        #expect(coordinator.model.menuBarStyle == .compact)
+        #expect(modelChanges == changesAfterInitial + 1)
+        #expect(await counter.count == 1, "표시 방식 변경은 네트워크 조회를 일으키지 않음")
+
+        coordinator.setMenuBarStyle(.compact)
+        #expect(modelChanges == changesAfterInitial + 1, "같은 값을 다시 고르면 다시 그리지 않음")
+
+        let relaunched = RefreshCoordinator(refresher: refresher, defaults: defaults, center: NotificationCenter())
+        defer { relaunched.stop() }
+        #expect(relaunched.model.menuBarStyle == .compact, "앱을 다시 켜도 유지")
+    }
+
     @Test func enablingServiceMidFlightShowsPendingImmediatelyThenFetchesMissing() async {
         let (defaults, suite) = makeDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }

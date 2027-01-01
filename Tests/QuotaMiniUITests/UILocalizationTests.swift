@@ -45,6 +45,12 @@ import Testing
 
         #expect(UIL10n.string("popover.auto_refresh_minutes", bundle: en) == "Auto Refresh (min)")
         #expect(UIL10n.string("popover.auto_refresh_minutes", bundle: ko) == "자동 갱신 (분)")
+        #expect(UIL10n.string("popover.menubar_style", bundle: en) == "Menu Bar")
+        #expect(UIL10n.string("popover.menubar_style", bundle: ko) == "메뉴바 표시")
+        #expect(UIL10n.string("popover.menubar_style.standard", bundle: en) == "Standard")
+        #expect(UIL10n.string("popover.menubar_style.standard", bundle: ko) == "기본")
+        #expect(UIL10n.string("popover.menubar_style.compact", bundle: en) == "Mini")
+        #expect(UIL10n.string("popover.menubar_style.compact", bundle: ko) == "초미니")
         #expect(UIL10n.format("popover.interval_minutes", bundle: en, 2) == "2m")
         #expect(StatusBarRenderer.toolTip(for: .remaining, bundle: en) == "5-hour limit left")
         #expect(StatusBarRenderer.toolTip(for: .used, bundle: ko) == "5시간 한도 사용량")

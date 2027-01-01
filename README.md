@@ -8,7 +8,9 @@ A tiny macOS menu bar app that shows how much of your **5-hour usage window** is
 **Codex**, **Claude Code**, and **Antigravity** — all in a single menu bar item.
 
 <img src="docs/screenshots/menubar-light.png" height="28" alt="Menu bar (light)"> &nbsp;
-<img src="docs/screenshots/menubar-dark.png" height="28" alt="Menu bar (dark)">
+<img src="docs/screenshots/menubar-dark.png" height="28" alt="Menu bar (dark)"> &nbsp;
+<img src="docs/screenshots/menubar-mini-light.png" height="28" alt="Menu bar Mini mode (light)"> &nbsp;
+<img src="docs/screenshots/menubar-mini-dark.png" height="28" alt="Menu bar Mini mode (dark)">
 
 <img src="docs/screenshots/popover-light.png" width="300" alt="Popover (light)"> &nbsp;
 <img src="docs/screenshots/popover-dark.png" width="300" alt="Popover (dark)">
@@ -16,6 +18,7 @@ A tiny macOS menu bar app that shows how much of your **5-hour usage window** is
 ## Features
 - One compact menu bar item with each service's logo and remaining percentage.
   `?` means you need to sign in again, `-` means the lookup failed, and `…` means it is still loading.
+- Switch between **Standard** (horizontal logos + `%`) and **Mini** (color-coded high-contrast dots stacked in 1–3 rows, automatically scaling to fit the number of enabled agents in ~25pt width) right from **Menu Bar** in the popover — ideal for MacBooks with a notch.
 - Click it to see how long until each window resets. If a sign-in has expired, **Sign In Again**
   runs that CLI's own login command in Terminal.
 - Switch between **Left** and **Used** in the popover to show the remaining or used percentage in
@@ -90,8 +93,9 @@ to sign in again.
 > about 5 minutes instead. Antigravity uses its documented `agy usage --json` command.
 
 ## Tip: MacBooks with a notch
-If the menu bar is crowded, macOS hides items behind the notch. You can tighten the spacing
-between all menu bar items, then log out and back in:
+Switch **Menu Bar** to **Mini** in the popover to stack all three services into ~25pt width (smaller than a single standard service slot). Hiding the services you don't use also makes QuotaMini narrower.
+
+If the rest of the menu bar is still crowded, you can tighten the spacing between all menu bar items, then log out and back in:
 ```sh
 defaults -currentHost write -globalDomain NSStatusItemSpacing -int 8
 defaults -currentHost write -globalDomain NSStatusItemSelectionPadding -int 8
@@ -101,7 +105,6 @@ To undo, delete both keys, then log out and back in:
 defaults -currentHost delete -globalDomain NSStatusItemSpacing
 defaults -currentHost delete -globalDomain NSStatusItemSelectionPadding
 ```
-Hiding the services you don't use also makes QuotaMini narrower.
 
 ## Build from source
 ```sh

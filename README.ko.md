@@ -8,13 +8,16 @@ macOS 메뉴바 한 칸에 **Codex**, **Claude Code**, **Antigravity**의 **5시
 보여 주는 초경량 앱입니다.
 
 <img src="docs/screenshots/menubar-light.png" height="28" alt="메뉴바(라이트)"> &nbsp;
-<img src="docs/screenshots/menubar-dark.png" height="28" alt="메뉴바(다크)">
+<img src="docs/screenshots/menubar-dark.png" height="28" alt="메뉴바(다크)"> &nbsp;
+<img src="docs/screenshots/menubar-mini-light.png" height="28" alt="메뉴바 초미니(라이트)"> &nbsp;
+<img src="docs/screenshots/menubar-mini-dark.png" height="28" alt="메뉴바 초미니(다크)">
 
 <img src="docs/screenshots/popover-light.png" width="300" alt="팝오버(라이트)"> &nbsp;
 <img src="docs/screenshots/popover-dark.png" width="300" alt="팝오버(다크)">
 
 ## 기능
 - 메뉴바 항목 하나에 서비스별 로고와 남은 %(또는 사용량 %). `?`는 다시 로그인 필요, `-`는 조회 실패, `…`는 조회 전.
+- 팝오버의 `메뉴바 표시`(`기본`·`초미니`)로 가로 1줄 모드와 **초미니 모드**(고대비 링 컬러 도트 · 활성 에이전트 1~3개에 맞춰 세로 1~3줄 자동 크기 조절, 3개 기준 약 25pt 폭)를 바로 전환할 수 있습니다.
 - 누르면 팝오버: 초기화까지 남은 시간, `다시 로그인`(터미널에서 각 CLI의 로그인 명령 실행),
   `표시할 에이전트` 선택과 개별 자동 갱신 간격 1·2·5분(기본 Codex·Antigravity 2분, Claude 5분),
   로그인 시 자동 실행, 지금 새로고침, 종료, 앱 버전.
@@ -79,8 +82,9 @@ Claude의 액세스 토큰은 약 8시간만 유효합니다. 이 토큰만 만�
 > 길어질 수 있으니 5분쯤 기다려 주세요. Antigravity는 문서화된 `agy usage --json` 명령을 씁니다.
 
 ## 팁: 노치가 있는 MacBook
-메뉴바가 붐비면 macOS가 노치 뒤로 항목을 숨깁니다. 모든 메뉴바 항목의 간격을 줄인 뒤
-로그아웃했다가 다시 로그인하세요:
+팝오버의 **메뉴바 표시**에서 **초미니**를 선택하면 세 서비스가 약 25pt(기존 1개 서비스 자리의 절반) 폭에 3줄로 수납됩니다. 안 쓰는 서비스를 숨기면 폭이 더 줄어듭니다.
+
+다른 메뉴바 항목까지 포함해 전체 간격을 더 줄이고 싶다면 아래 명령 실행 후 로그아웃했다가 다시 로그인하세요:
 ```sh
 defaults -currentHost write -globalDomain NSStatusItemSpacing -int 8
 defaults -currentHost write -globalDomain NSStatusItemSelectionPadding -int 8
@@ -90,7 +94,6 @@ defaults -currentHost write -globalDomain NSStatusItemSelectionPadding -int 8
 defaults -currentHost delete -globalDomain NSStatusItemSpacing
 defaults -currentHost delete -globalDomain NSStatusItemSelectionPadding
 ```
-안 쓰는 서비스를 숨기면 QuotaMini 폭도 줄어듭니다.
 
 ## 소스에서 굽기
 ```sh

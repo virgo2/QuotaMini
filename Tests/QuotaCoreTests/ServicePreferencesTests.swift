@@ -40,6 +40,16 @@ import Testing
         services = ServicePreferences.toggling(.codex, enabled: true, in: services)
         #expect(services == [.codex, .claude, .antigravity])
     }
+
+    @Test func sanitizesMenuBarStyleStoredValues() {
+        #expect(MenuBarStyle.sanitized(nil) == .standard)
+        #expect(MenuBarStyle.sanitized("standard") == .standard)
+        #expect(MenuBarStyle.sanitized("compact") == .compact)
+        #expect(MenuBarStyle.sanitized("mini") == .standard)
+        #expect(MenuBarStyle.sanitized("") == .standard)
+        #expect(MenuBarStyle.sanitized(123) == .standard)
+        #expect(MenuBarStyle.sanitized(true) == .standard)
+    }
 }
 
 @Suite struct SelectiveFetchingTests {
