@@ -4,7 +4,7 @@ import QuotaCore
 
 /// 메뉴바 항목 하나에 들어갈 그림을 만든다.
 /// - 기본(`standard`): [로고] 2%  [로고] 70%  [로고] 48% (단색 템플릿 이미지)
-/// - 초미니(`compact`, C08-D): 고대비 링 도트 + 숫자 1~3줄 스택 (라이트/다크 자동 대응)
+/// - 초미니(`compact`, C08-A): 컬러 도트 + 숫자 1~3줄 스택 (라이트/다크 자동 대응)
 public enum StatusBarRenderer {
     /// 로고 틀 크기. SVG 안쪽 여백(약 10%)을 빼면 보이는 로고 높이는 약 12.5pt(캡처와 같음).
     public static let iconSize: CGFloat = 15
@@ -129,25 +129,25 @@ public enum StatusBarRenderer {
         return label.hasSuffix("%") ? String(label.dropLast()) : label
     }
 
-    /// 초미니(C08-D) 모드에서 서비스별 고대비 브랜드 색상을 반환한다.
+    /// 초미니(C08-A) 모드에서 서비스별 브랜드 색상을 반환한다.
     public static func compactBrandColor(for service: Service, isDark: Bool) -> NSColor {
         switch service {
         case .codex:
             return isDark
-                ? NSColor(srgbRed: 0.36, green: 0.98, blue: 0.72, alpha: 1.0)
-                : NSColor(srgbRed: 0.02, green: 0.54, blue: 0.38, alpha: 1.0)
+                ? NSColor(srgbRed: 0.25, green: 0.90, blue: 0.68, alpha: 1.0)
+                : NSColor(srgbRed: 0.04, green: 0.56, blue: 0.42, alpha: 1.0)
         case .claude:
             return isDark
-                ? NSColor(srgbRed: 1.00, green: 0.55, blue: 0.36, alpha: 1.0)
-                : NSColor(srgbRed: 0.84, green: 0.33, blue: 0.16, alpha: 1.0)
+                ? NSColor(srgbRed: 0.98, green: 0.57, blue: 0.40, alpha: 1.0)
+                : NSColor(srgbRed: 0.82, green: 0.36, blue: 0.20, alpha: 1.0)
         case .antigravity:
             return isDark
-                ? NSColor(srgbRed: 0.44, green: 0.76, blue: 1.00, alpha: 1.0)
-                : NSColor(srgbRed: 0.12, green: 0.42, blue: 0.94, alpha: 1.0)
+                ? NSColor(srgbRed: 0.45, green: 0.72, blue: 1.00, alpha: 1.0)
+                : NSColor(srgbRed: 0.16, green: 0.45, blue: 0.92, alpha: 1.0)
         }
     }
 
-    /// 초미니(C08-D) 레이아웃: 활성 에이전트 수(1·2·3)에 따라 도트와 글자 크기를 비례 조정한다.
+    /// 초미니(C08-A) 레이아웃: 활성 에이전트 수(1·2·3)에 따라 도트와 글자 크기를 비례 조정한다.
     public static func compactLayout(for items: [Item], height: CGFloat) -> CompactLayout {
         let count = items.count
         guard count > 0 else {
@@ -156,13 +156,13 @@ public enum StatusBarRenderer {
                 rows: [],
                 fontSize: 13.0,
                 fontWeight: .medium,
-                haloOutset: 0.75,
+                haloOutset: 0,
                 rightAlignText: false
             )
         }
 
-        let haloOutset: CGFloat = 0.75
-        let dotX: CGFloat = 1.25
+        let haloOutset: CGFloat = 0
+        let dotX: CGFloat = 1.0
         let trailingPad: CGFloat = 0.5
 
         let canvasHeight: CGFloat
@@ -178,8 +178,8 @@ public enum StatusBarRenderer {
         case 1:
             canvasHeight = max(height, 22)
             stackHeight = canvasHeight
-            dotDiameter = 7.2
-            dotToText = 2.8
+            dotDiameter = 7.0
+            dotToText = 3.0
             fontSize = 13.0
             fontWeight = .medium
             minSample = "00%"
@@ -187,8 +187,8 @@ public enum StatusBarRenderer {
         case 2:
             canvasHeight = max(height, 22)
             stackHeight = 21.0
-            dotDiameter = 5.8
-            dotToText = 2.2
+            dotDiameter = 5.6
+            dotToText = 2.4
             fontSize = 10.5
             fontWeight = .semibold
             minSample = "00"
@@ -196,8 +196,8 @@ public enum StatusBarRenderer {
         default:
             canvasHeight = max(height, 24)
             stackHeight = 24.0
-            dotDiameter = 4.8
-            dotToText = 2.0
+            dotDiameter = 4.6
+            dotToText = 2.2
             fontSize = 8.0
             fontWeight = .semibold
             minSample = "00"
@@ -280,25 +280,11 @@ public enum StatusBarRenderer {
             let textColor = isDark
                 ? NSColor(white: 1.0, alpha: 0.95)
                 : NSColor(white: 0.08, alpha: 0.88)
-            let haloColor = isDark
-                ? NSColor(white: 0.0, alpha: 0.38)
-                : NSColor(white: 1.0, alpha: 0.85)
-            let innerStrokeColor = isDark
-                ? NSColor(white: 1.0, alpha: 0.35)
-                : NSColor(white: 0.0, alpha: 0.18)
 
             for row in layout.rows {
                 ctx.saveGState()
-                let haloRect = row.dotRect.insetBy(dx: -layout.haloOutset, dy: -layout.haloOutset)
-                ctx.setFillColor(haloColor.cgColor)
-                ctx.fillEllipse(in: haloRect)
-
                 ctx.setFillColor(compactBrandColor(for: row.service, isDark: isDark).cgColor)
                 ctx.fillEllipse(in: row.dotRect)
-
-                ctx.setStrokeColor(innerStrokeColor.cgColor)
-                ctx.setLineWidth(isDark ? 0.5 : 0.4)
-                ctx.strokeEllipse(in: row.dotRect.insetBy(dx: 0.25, dy: 0.25))
                 ctx.restoreGState()
 
                 drawCoreText(

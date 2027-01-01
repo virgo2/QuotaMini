@@ -248,13 +248,6 @@ struct PopoverView: View {
                         ForEach(Service.allCases, id: \.self) { service in
                             Circle()
                                 .fill(Color(nsColor: StatusBarRenderer.compactBrandColor(for: service, isDark: isDark)))
-                                .overlay(
-                                    Circle()
-                                        .strokeBorder(
-                                            isDark ? Color.white.opacity(0.28) : Color.black.opacity(0.18),
-                                            lineWidth: 0.4
-                                        )
-                                )
                                 .frame(width: 3.5, height: 3.5)
                         }
                     }

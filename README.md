@@ -18,7 +18,7 @@ A tiny macOS menu bar app that shows how much of your **5-hour usage window** is
 ## Features
 - One compact menu bar item with each service's logo and remaining percentage.
   `?` means you need to sign in again, `-` means the lookup failed, and `…` means it is still loading.
-- Switch between **Standard** (horizontal logos + `%`) and **Mini** (color-coded high-contrast dots stacked in 1–3 rows, automatically scaling to fit the number of enabled agents in ~25pt width) right from **Menu Bar** in the popover — ideal for MacBooks with a notch.
+- Switch between **Standard** (horizontal logos + `%`) and **Mini** (clean color-coded dots stacked in 1–3 rows, automatically scaling to fit the number of enabled agents in ~24pt width) right from **Menu Bar** in the popover — ideal for MacBooks with a notch.
 - Click it to see how long until each window resets. If a sign-in has expired, **Sign In Again**
   runs that CLI's own login command in the background so the sign-in page opens directly in your
   browser, then refreshes that service automatically once login finishes (falling back to Terminal
